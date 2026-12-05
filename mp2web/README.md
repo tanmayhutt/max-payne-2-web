@@ -1,7 +1,7 @@
 # Max Payne 2 in the browser (personal port)
 
 Static x86-to-C translation of the original game's programs, to be compiled to WebAssembly, with replacements
-for the Windows services the game uses (Direct3D 8 to WebGPU, DirectSound, input, files).
+for the Windows services the game uses (Direct3D 8 to WebGL 2, DirectSound, input, files).
 
 ## Rules for this project
 
@@ -15,21 +15,41 @@ for the Windows services the game uses (Direct3D 8 to WebGPU, DirectSound, input
 
 ## Layout
 
-- `tools/pe.py`: loads the game's EXE and DLLs into one fixed address space.
-- `tools/survey.py`: census of the machine code (`.venv/bin/python tools/survey.py game`).
-- `tools/lift.py`: the translator. `--modules a.dll,b.dll` limits it to some modules.
-- `host/rt.h`, `host/rt.c`: runtime the translated code runs on (memory, x87 helpers, call dispatch).
-- `host/win32.c`, `host/files.c`, `host/d3d8.c`, `host/main.c`: the Windows layer, files and registry, Direct3D 8, and the
-  native launcher.
-- `gamedata/`: the game folder extracted from the zip, read-only by design. `userdata/`: everything the game writes.
-- `tests/t_crt.c`: checks translated functions of the game's C runtime against this machine's C library.
-- `out/`: generated C and builds (can be deleted and regenerated).
+Translator and tools (`tools/`):
+
+- `pe.py`: loads the game's EXE and DLLs into one fixed address space.
+- `survey.py`: census of the machine code (`.venv/bin/python tools/survey.py game`).
+- `lift.py`: the translator. `--modules a.dll,b.dll` limits it to some modules.
+- `build_native.py`, `build_web.py`: compile the translated C with the host layer, for this machine or for the browser.
+- `serve.py`: local server for the browser build.
+- `img.py`: find, dump or disassemble parts of the loaded game image. `compose.py`: turn a dumped frame into a PNG.
+- `stub.py`: add a placeholder for a Windows function.
+
+Host layer (`host/`), the replacements for what the game expects from Windows:
+
+- `rt.h`, `rt.c`, `mmx.h`: runtime the translated code runs on (memory, x87 and MMX helpers, call dispatch).
+- `win32.c`, `win32.h`: the Windows functions. `files.c`: files and registry. `threads.c`: threads, locks, events.
+- `window.c`, `dinput.c`: window messages and DirectInput.
+- `d3d8.c`, `d3d8dev.c`, `d3d8res.c`, `d3d8.h`: Direct3D 8 objects, device state and resources.
+- `d3d8gl.c`: drawing through SDL3 and OpenGL, kept to the WebGL 2 subset.
+- `dsound.c`: DirectSound and the mixer.
+- `main.c`: native launcher. `web.c`: browser launcher.
+
+Other:
+
+- `web/index.html`: the page of the browser build.
+- `tests/t_crt.c`, `tests/t_mmx.c`: check translated functions against this machine's C library.
+- `build.sh`, `run.sh`, `newgame.env`: native build, build and run, scripted start of a new game.
+- `requirements.txt`: Python packages the tools need.
+
+Not in the repository (ignored): `game/` (the game's programs), `gamedata/` (the game folder, read-only by design),
+`userdata/` (everything the game writes), `out/` (generated C and builds, can be deleted and regenerated).
 
 ## Commands
 
 The Python environment does not survive being moved to another folder. Recreate it with:
 
-    uv venv .venv && uv pip install --python .venv/bin/python capstone
+    uv venv .venv && uv pip install --python .venv/bin/python -r requirements.txt
 
 Translate and test the C runtime (about 10 seconds):
 
@@ -66,8 +86,8 @@ Rebuild what changed and run the native build of the game (first build takes abo
   `MP2_SNDLOG=1` logs every sound call and the output level, `MP2_SNDDUMP=<file>` records the mixed output.
   `MP2_GLERR=1` reports draws that GL refuses, `MP2_PROBE=x,y,secs` lists each draw that changes one pixel in the first frame after `secs` seconds.
   With a save present, `MP2_INPUT=950:106:280320` picks "Resume Game" on the main menu.
-- Not done yet: sound in videos (Bink), EAX effects, keyboard in menus, clip planes, vertex blending,
-  C++ exceptions.
+- Sound in videos works (the Bink library finds DirectSound by name). Clip plane 0 works.
+- Not done yet: EAX effects, keyboard in menus, clip planes beyond the first, vertex blending, C++ exceptions.
 
 Commands: `./build.sh` compiles, `./run.sh` compiles and runs (the game runs until stopped).
 
@@ -82,8 +102,8 @@ The page copies the game folder once into the browser's private storage (OPFS `g
 pick or from the local server. Saves and settings go to OPFS `save/`. The server listens on this computer only.
 `?autostart=1` starts at once, `?nolock=1` leaves the mouse free, and any `MP2_*` debugging variable can be given
 as a URL parameter. Checked in a Chromium browser: intro video, menu, New Game, comic panels and the first level
-run, the keyboard moves Max, quick save writes the game's own save file to OPFS, and sound plays (menu music
-and in-game sound; the intro video is still silent).
+run, the keyboard moves Max, quick save writes the game's own save file to OPFS, and sound plays (intro video, menu music
+and in-game sound). "Resume Game" loads the save after a page reload.
 
 How it fits a browser: guest addresses are the page's own memory addresses (the host's data sits above
 0xC0000000). The game runs on its own thread. Drawing and input run on the page's main thread, and `host/web.c`
