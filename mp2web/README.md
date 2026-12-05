@@ -60,15 +60,18 @@ Rebuild what changed and run the native build of the game (first build takes abo
   kept in `userdata/registry.txt`.
 - The game starts with its own `-nodialog` switch. The video settings its launcher would save are seeded.
 - MMX is translated and tested (`tests/t_mmx.c`). Only the Bink library is told the CPU has it.
-- Not done yet: drawing (the device records state and resources but draws nothing), sound (the game is told
-  there is no sound device), real input events, C++ exceptions, WebAssembly build.
+- Drawing works in the native build (`host/d3d8gl.c`, SDL3 and OpenGL kept to the WebGL 2 subset): intro, menu,
+  New Game and the first level show correctly. Mouse and keyboard reach the game through DirectInput.
+- Not done yet: sound (the game is told there is no sound device), keyboard in menus, clip planes, vertex
+  blending, C++ exceptions, WebAssembly build.
 
 Commands: `./build.sh` compiles, `./run.sh` compiles and runs (the game runs until stopped).
 
 Debugging aids: `MP2_TRACE=1` logs every Windows and Direct3D call. `MP2_WATCH=<return address>` and
 `MP2_WATCH_TARGET=<function address>` report one call site or callee with the text its arguments point at.
 `MP2_DUMP=<frame>` writes that frame's textured quads to `out/dump/`, and `tools/compose.py` turns them into a
-PNG. `MP2_ARGS` replaces the game's command-line switches. `tools/stub.py name:args:result` adds a placeholder.
+PNG. `MP2_SHOT_SECS=<seconds>,...` saves screenshots to `out/`. `. ./newgame.env; ./out/mp2` starts a new game by
+scripted mouse clicks. `MP2_ARGS` replaces the game's command-line switches. `tools/stub.py name:args:result` adds a placeholder.
 
 The repository holds only the translator and host code. Game files, and everything generated from them
 (`game/`, `gamedata/`, `out/`, `userdata/`), are ignored and must never be committed.

@@ -7,9 +7,11 @@
 #include "win32.h"
 #include "d3d8.h"
 #include <SDL3/SDL.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #ifdef __EMSCRIPTEN__
 #include <GLES3/gl3.h>
 #define GLSL_VERSION "#version 300 es\nprecision highp float;\n"
@@ -28,7 +30,7 @@ static SDL_Window *window;
 static int off;                 // MP2_HEADLESS=1: no window, nothing drawn
 static int tw, th;              // size of the off-screen target (the back buffer)
 static GLuint fbo, fbo_colour, fbo_depth, vao, stream_vbo, stream_ibo;
-typedef struct GLRes { GLuint id; uint32_t version; int valid; } GLRes;
+typedef struct GLRes { GLuint id; uint32_t version; int valid, tag; } GLRes; // tag: 1 texture, 3 buffer, 4 renderbuffer
 static GLRes *glres;
 static int glres_n;
 
@@ -101,7 +103,8 @@ static void chunk(FILE *f, const char *type, const uint8_t *data, uint32_t n) {
 }
 static void screenshot(uint32_t frame) {
   char path[64];
-  snprintf(path, sizeof path, "out/shot_%u.png", frame);
+  if (frame >= 1000000000u) snprintf(path, sizeof path, "out/shot_t%u.png", frame - 1000000000u);
+  else snprintf(path, sizeof path, "out/shot_%u.png", frame);
   size_t row = (size_t)tw * 3 + 1, raw_n = row * (size_t)th;
   uint8_t *rgba = malloc((size_t)tw * th * 4), *raw = malloc(raw_n), *z = malloc(raw_n + raw_n / 65535 * 5 + 16);
   glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -133,6 +136,17 @@ static void screenshot(uint32_t frame) {
     fprintf(stderr, "gfx: wrote %s\n", path);
   }
   free(rgba); free(raw); free(z);
+}
+// MP2_SHOT_SECS=<seconds>[,...]: also by time since the start, as out/shot_t<seconds>.png (frame counts say little while loading)
+static int want_shot_secs(void) {
+  static int next = -1, list[64], n;
+  static time_t t0;
+  if (next < 0) {
+    next = 0; t0 = time(0);
+    for (const char *s = getenv("MP2_SHOT_SECS"); s && *s && n < 64;) { list[n++] = atoi(s); s = strchr(s, ','); if (s) s++; }
+  }
+  if (next < n && time(0) - t0 >= list[next]) return list[next++];
+  return -1;
 }
 static int want_shot(uint32_t frame) {
   const char *s = getenv("MP2_SHOT");
@@ -243,6 +257,7 @@ void gfx_present(void) {
   scripted_input(d3d8_frame);
   if (!init()) return;
   if (want_shot(d3d8_frame)) screenshot(d3d8_frame);
+  { int secs = want_shot_secs(); if (secs >= 0) screenshot(1000000000u + (uint32_t)secs); }
   glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
   int ww, wh;
@@ -262,11 +277,14 @@ static GLRes *glres_at(int i) {
   }
   return &glres[i];
 }
+static void targets_drop(void);
 void gfx_resource_freed(int i) {
   if (off || i >= glres_n || !glres[i].valid) return;
-  if (d3d_res[i].kind == K_TEXTURE || d3d_res[i].kind == K_CUBE) glDeleteTextures(1, &glres[i].id);
+  if (glres[i].tag == 1) glDeleteTextures(1, &glres[i].id);
+  else if (glres[i].tag == 4) glDeleteRenderbuffers(1, &glres[i].id);
   else glDeleteBuffers(1, &glres[i].id);
   memset(&glres[i], 0, sizeof *glres);
+  targets_drop(); // a framebuffer object may still point at it
 }
 // One level's pixels as RGBA bytes (or passed through when compressed). Returns the GL compressed format, or 0.
 static GLenum to_rgba(const Res *s, uint8_t *out) {
@@ -293,51 +311,80 @@ static GLenum to_rgba(const Res *s, uint8_t *out) {
 static GLuint texture_for(int i) {
   Res *t = &d3d_res[i];
   GLRes *g = glres_at(i);
-  if (t->kind != K_TEXTURE) { once("texture kind", t->kind); return 0; }
-  if (!g->valid) { glGenTextures(1, &g->id); g->valid = 1; g->version = ~t->version; }
-  glBindTexture(GL_TEXTURE_2D, g->id);
+  int cube = t->kind == K_CUBE, faces = cube ? 6 : 1;
+  GLenum target = cube ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+  if (t->kind != K_TEXTURE && !cube) { once("texture kind", t->kind); return 0; }
+  int fresh = !g->valid;
+  if (fresh) { glGenTextures(1, &g->id); g->valid = 1; g->tag = 1; g->version = ~t->version; }
+  glBindTexture(target, g->id);
+  if (t->usage & 3) { // drawn into by the game (render target or depth): storage only, nothing to upload
+    if (fresh) {
+      for (int f = 0; f < faces; f++) glTexImage2D(cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)f : GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)t->w, (GLsizei)t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+      glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, 0);
+    }
+    return g->id;
+  }
   if (g->version != t->version) {
     g->version = t->version;
     static uint8_t *buf;
     static size_t cap;
     int last = -1;
     for (uint32_t l = 0; l < t->levels; l++) {
-      Res *s = &d3d_res[t->subs[l]];
-      if (!s->mem) break; // levels the game never filled are left out
-      size_t need = 4 * (size_t)s->w * s->h;
-      if (need > cap) { buf = realloc(buf, need); cap = need; }
-      GLenum comp = to_rgba(s, buf);
-      if (comp) glCompressedTexImage2D(GL_TEXTURE_2D, (GLint)l, comp, (GLsizei)s->w, (GLsizei)s->h, 0, (GLsizei)s->size, MEM + s->mem);
-      else glTexImage2D(GL_TEXTURE_2D, (GLint)l, GL_RGBA8, (GLsizei)s->w, (GLsizei)s->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+      int have = 0;
+      for (int f = 0; f < faces; f++) have += d3d_res[t->subs[(uint32_t)f * t->levels + l]].mem != 0;
+      if (!have) break; // levels the game never filled are left out
+      for (int f = 0; f < faces; f++) {
+        Res *s = &d3d_res[t->subs[(uint32_t)f * t->levels + l]];
+        GLenum ft = cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)f : GL_TEXTURE_2D;
+        size_t need = 4 * (size_t)s->w * s->h;
+        if (need > cap) { buf = realloc(buf, need); cap = need; }
+        if (!s->mem) { memset(buf, 0, need); glTexImage2D(ft, (GLint)l, GL_RGBA8, (GLsizei)s->w, (GLsizei)s->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf); continue; }
+        GLenum comp = to_rgba(s, buf);
+        if (comp) glCompressedTexImage2D(ft, (GLint)l, comp, (GLsizei)s->w, (GLsizei)s->h, 0, (GLsizei)s->size, MEM + s->mem);
+        else glTexImage2D(ft, (GLint)l, GL_RGBA8, (GLsizei)s->w, (GLsizei)s->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, buf);
+      }
       last = (int)l;
     }
-    if (last < 0) { static const uint8_t black[4] = {0, 0, 0, 255}; glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black); last = 0; }
-    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, last);
+    if (last < 0) {
+      static const uint8_t black[4] = {0, 0, 0, 255};
+      for (int f = 0; f < faces; f++) glTexImage2D(cube ? GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)f : GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, black);
+      last = 0;
+    }
+    glTexParameteri(target, GL_TEXTURE_MAX_LEVEL, last);
   }
   return g->id;
 }
 static GLenum address(uint32_t a) { return a == 1 ? GL_REPEAT : a == 2 ? GL_MIRRORED_REPEAT : GL_CLAMP_TO_EDGE; }
-static void sampler(uint32_t stage, int has_mips) {
+static void sampler(GLenum target, uint32_t stage, int has_mips) {
   const uint32_t *t = d3d_dev.tss[stage];
   uint32_t mag = t[16], min = t[17], mip = has_mips ? t[18] : 0;
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)address(t[13]));
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)address(t[14]));
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag >= 2 ? GL_LINEAR : GL_NEAREST);
+  glTexParameteri(target, GL_TEXTURE_WRAP_S, (GLint)address(t[13]));
+  glTexParameteri(target, GL_TEXTURE_WRAP_T, (GLint)address(t[14]));
+  glTexParameteri(target, GL_TEXTURE_MAG_FILTER, mag >= 2 ? GL_LINEAR : GL_NEAREST);
   GLint f = min >= 2 ? (mip >= 2 ? GL_LINEAR_MIPMAP_LINEAR : mip == 1 ? GL_LINEAR_MIPMAP_NEAREST : GL_LINEAR)
                      : (mip >= 2 ? GL_NEAREST_MIPMAP_LINEAR : mip == 1 ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, f);
+  glTexParameteri(target, GL_TEXTURE_MIN_FILTER, f);
 }
 
-// ---- fixed-function shaders ----------------------------------------------------------------------------------
-// One program per combination of vertex layout and texture stage setup, built when first needed.
+// ---- shaders -------------------------------------------------------------------------------------------------
+// One GL program per combination of vertex processing (a vertex format with its lighting, fog and texture
+// coordinate setup, or one of the game's vertex shaders) and pixel processing (the texture stage setup, or one of
+// the game's pixel shaders). Built when first needed.
 typedef struct Key {
-  uint8_t rhw, diffuse, specular, ntex, spec_add, alpha_func;
-  uint8_t stages;                 // how many texture stages are active
+  uint32_t vs, fvf, ps;           // vs/ps: 0 for fixed function, else the game's shader handle
+  uint8_t lighting, nlights, colorvertex, src[4], specular_on; // src: diffuse, specular, ambient, emissive material source
+  uint8_t fog;                    // 0 off, 1 from the vertex (specular alpha or oFog), 2 exp, 3 exp2, 4 linear by depth
+  uint8_t tcgen[8], tcxf[8];      // per stage: generated coordinates (1 normal, 2 position, 3 reflection); transform count, +8 projected
+  uint8_t spec_add, alpha_func, stages;
   uint8_t op[8][2], arg[8][6];    // colour op, alpha op; colour args 1 2 0, alpha args 1 2 0
-  uint8_t has_tex[8], tci[8], result_temp[8];
+  uint8_t has_tex[8], tci[8], result_temp[8], cube[8];
 } Key;
-typedef struct Program { Key key; GLuint id; GLint u_vp, u_wvp, u_tfactor, u_alpharef; } Program;
-static Program programs[256];
+typedef struct Program {
+  Key key; GLuint id;
+  GLint u_vp, u_wvp, u_wv, u_tfactor, u_alpharef, u_fogc, u_fogp, u_c, u_pc, u_texmat, u_bem;
+  GLint u_mat, u_mpow, u_amb, u_ldif, u_lspc, u_lamb, u_lpos, u_ldir, u_latt, u_lspot;
+} Program;
+static Program programs[1024];
 static int program_n;
 
 static char *src;
@@ -415,47 +462,371 @@ static void emit_op(const char *dst, const char *mask, uint8_t op, const Key *k,
   }
   emit("  %s.%s = clamp(%s, 0.0, 1.0).%s;\n", dst, mask, e, mask);
 }
-static Program *program_for(const Key *k) {
-  for (int i = 0; i < program_n; i++) if (!memcmp(&programs[i].key, k, sizeof *k)) return &programs[i];
-  if (program_n == 256) { fprintf(stderr, "gfx: too many shader combinations\n"); exit(2); }
-  Program *p = &programs[program_n++];
-  p->key = *k;
-  // vertex shader
-  src_n = 0;
-  emit(GLSL_VERSION "layout(location=0) in vec4 a_pos;\nlayout(location=2) in vec4 a_dif;\nlayout(location=3) in vec4 a_spc;\n");
-  for (int i = 0; i < 8; i++) emit("layout(location=%d) in vec4 a_tc%d;\n", 4 + i, i);
-  emit("uniform vec4 u_vp;\nuniform mat4 u_wvp;\nout vec4 v_dif;\nout vec4 v_spc;\n");
-  for (int i = 0; i < k->stages; i++) emit("out vec4 v_tc%d;\n", i);
-  emit("void main() {\n");
-  if (k->rhw) // screen coordinates: x, y in pixels of the target, z in 0..1, 1/w for perspective
-    emit("  float w = a_pos.w != 0.0 ? 1.0 / a_pos.w : 1.0;\n"
-         "  gl_Position = vec4((a_pos.x + 0.5 - u_vp.x) * u_vp.z - 1.0, (a_pos.y + 0.5 - u_vp.y) * u_vp.w - 1.0, a_pos.z * 2.0 - 1.0, 1.0) * w;\n");
-  else // clip space: flip y (row 0 is the top), move by half a pixel, and take z from 0..w to -w..w
-    emit("  vec4 p = u_wvp * vec4(a_pos.xyz, 1.0);\n"
-         "  gl_Position = vec4(p.x + u_vp.z * 0.5 * p.w, -p.y + u_vp.w * 0.5 * p.w, p.z * 2.0 - p.w, p.w);\n");
-  emit("  v_dif = %s;\n  v_spc = %s;\n", k->diffuse ? "a_dif.bgra" : "vec4(1.0)", k->specular ? "a_spc.bgra" : "vec4(0.0)");
-  for (int i = 0; i < k->stages; i++) emit("  v_tc%d = a_tc%d;\n", i, k->tci[i] < 8 ? k->tci[i] : 0);
-  emit("}\n");
-  GLuint vs = compile(GL_VERTEX_SHADER, src);
-  // fragment shader
-  src_n = 0;
-  emit(GLSL_VERSION "in vec4 v_dif;\nin vec4 v_spc;\nuniform vec4 u_tfactor;\nuniform float u_alpharef;\nout vec4 o_colour;\n");
-  for (int i = 0; i < k->stages; i++) emit("in vec4 v_tc%d;\nuniform sampler2D u_tex%d;\n", i, i);
-  emit("void main() {\n  vec4 cur = v_dif;\n  vec4 tmp = vec4(0.0);\n");
-  for (int s = 0; s < k->stages; s++) {
-    if (k->has_tex[s]) emit("  vec4 tex%d = texture(u_tex%d, v_tc%d.xy);\n", s, s, s);
-    else emit("  vec4 tex%d = vec4(1.0);\n", s); // a stage without a texture reads as white
-    const char *dst = k->result_temp[s] ? "tmp" : "cur";
-    emit("  {\n  vec4 r = %s;\n", dst);
-    emit_op("r", "rgb", k->op[s][0], k, s, 0);
-    if (k->op[s][1] != 1) emit_op("r", "a", k->op[s][1], k, s, 1);
-    emit("  %s = r;\n  }\n", dst);
+
+// ---- the game's own shaders: Direct3D 8 token streams to GLSL -----------------------------------------------------
+static int tok_type(uint32_t t) { return (int)((t >> 28) & 7); }
+static int tok_num(uint32_t t) { return (int)(t & 0x1FFF); }
+static const char *mask_of(uint32_t t) { // destination write mask
+  static char m[8][5];
+  static int k;
+  char *o = m[k++ & 7];
+  int n = 0;
+  for (int i = 0; i < 4; i++) if (t & (0x10000u << i)) o[n++] = "xyzw"[i];
+  o[n] = 0;
+  if (!n) memcpy(o, "xyzw", 5);
+  return o;
+}
+// A source operand as a vec4 expression.
+static const char *src_of(uint32_t t, int ps) {
+  static char b[8][160];
+  static int k;
+  char *o = b[k++ & 7], reg[64], sw[5];
+  int n = tok_num(t);
+  if (ps) snprintf(reg, sizeof reg, "%c%d", "rvct"[tok_type(t) & 3], n);
+  else switch (tok_type(t)) {
+    case 0: snprintf(reg, sizeof reg, "r%d", n); break;
+    case 1: snprintf(reg, sizeof reg, "i%d", n); break;
+    case 2: if (t & 0x2000) snprintf(reg, sizeof reg, "c[clamp(a0 + %d, 0, 95)]", n); else snprintf(reg, sizeof reg, "c[%d]", n < 96 ? n : 0); break;
+    default: snprintf(reg, sizeof reg, "vec4(0.0)"); break;
   }
-  if (k->spec_add) emit("  cur.rgb += v_spc.rgb;\n");
+  for (int i = 0; i < 4; i++) sw[i] = "xyzw"[(t >> (16 + 2 * i)) & 3];
+  sw[4] = 0;
+  const char *s = strcmp(sw, "xyzw") ? sw : 0;
+  char v[100];
+  if (s) snprintf(v, sizeof v, "%s.%s", reg, s); else snprintf(v, sizeof v, "%s", reg);
+  switch ((t >> 24) & 15) {
+    case 0: default: snprintf(o, 160, "%s", v); break;
+    case 1: snprintf(o, 160, "(-%s)", v); break;
+    case 2: snprintf(o, 160, "(%s - 0.5)", v); break;
+    case 3: snprintf(o, 160, "(0.5 - %s)", v); break;
+    case 4: snprintf(o, 160, "(%s * 2.0 - 1.0)", v); break;
+    case 5: snprintf(o, 160, "(1.0 - %s * 2.0)", v); break;
+    case 6: snprintf(o, 160, "(1.0 - %s)", v); break;
+    case 7: snprintf(o, 160, "(%s * 2.0)", v); break;
+    case 8: snprintf(o, 160, "(%s * -2.0)", v); break;
+  }
+  return o;
+}
+static int count_params(const uint32_t *p, const uint32_t *end) { int n = 0; while (p + n < end && (p[n] & 0x80000000u)) n++; return n; }
+
+// Vertex shader 1.1. Inputs i0..i15 come from the declaration; outputs are the same varyings the fixed function writes.
+static void vs_body(const Shader *sh) {
+  const uint32_t *p = sh->code + 1, *end = sh->code + sh->ncode;
+  while (p < end) {
+    uint32_t op = *p & 0xFFFF;
+    if (op == 0xFFFF) break;
+    if (op == 0xFFFE) { p += 1 + ((*p >> 16) & 0x7FFF); continue; }
+    p++;
+    if (op == 0x51) { emit("  c_def%d = vec4(0.0);\n", tok_num(p[0])); p += 5; continue; } // not in Direct3D 8 vertex shaders
+    int np = count_params(p, end);
+    if (!np) continue;
+    uint32_t d = p[0];
+    const uint32_t *s = p + 1;
+    char dst[32], e[700];
+    int n = tok_num(d);
+    switch (tok_type(d)) {
+      case 0: snprintf(dst, sizeof dst, "r%d", n); break;
+      case 3: snprintf(dst, sizeof dst, "a0"); break;
+      case 4: snprintf(dst, sizeof dst, "%s", n == 0 ? "oPos" : n == 1 ? "oFog" : "oPts"); break;
+      case 5: snprintf(dst, sizeof dst, "oD%d", n & 1); break;
+      case 6: snprintf(dst, sizeof dst, "oT%d", n & 7); break;
+      default: snprintf(dst, sizeof dst, "r0"); break;
+    }
+#define S(i) src_of(s[i], 0)
+    e[0] = 0;
+    switch (op) {
+      case 1: snprintf(e, sizeof e, "%s", S(0)); break;
+      case 2: snprintf(e, sizeof e, "%s + %s", S(0), S(1)); break;
+      case 3: snprintf(e, sizeof e, "%s - %s", S(0), S(1)); break;
+      case 4: snprintf(e, sizeof e, "%s * %s + %s", S(0), S(1), S(2)); break;
+      case 5: snprintf(e, sizeof e, "%s * %s", S(0), S(1)); break;
+      case 6: snprintf(e, sizeof e, "vec4(rcp1(%s.x))", S(0)); break;
+      case 7: snprintf(e, sizeof e, "vec4(rsq1(%s.x))", S(0)); break;
+      case 8: snprintf(e, sizeof e, "vec4(dot(%s.xyz, %s.xyz))", S(0), S(1)); break;
+      case 9: snprintf(e, sizeof e, "vec4(dot(%s, %s))", S(0), S(1)); break;
+      case 10: snprintf(e, sizeof e, "min(%s, %s)", S(0), S(1)); break;
+      case 11: snprintf(e, sizeof e, "max(%s, %s)", S(0), S(1)); break;
+      case 12: snprintf(e, sizeof e, "vec4(lessThan(%s, %s))", S(0), S(1)); break;
+      case 13: snprintf(e, sizeof e, "vec4(greaterThanEqual(%s, %s))", S(0), S(1)); break;
+      case 14: case 0x4E: snprintf(e, sizeof e, "vec4(exp2(%s.x))", S(0)); break;
+      case 15: case 0x4F: snprintf(e, sizeof e, "vec4(log2(max(abs(%s.x), 1e-30)))", S(0)); break;
+      case 16: snprintf(e, sizeof e, "lit4(%s)", S(0)); break;
+      case 17: snprintf(e, sizeof e, "vec4(1.0, %s.y * %s.y, %s.z, %s.w)", S(0), S(1), S(0), S(1)); break;
+      case 19: snprintf(e, sizeof e, "fract(%s)", S(0)); break;
+      case 20: case 21: case 22: case 23: case 24: { // matrix rows are consecutive constants
+        int rows = op == 20 || op == 22 ? 4 : op == 24 ? 2 : 3, three = op >= 22;
+        int o = snprintf(e, sizeof e, "vec4(");
+        for (int i = 0; i < 4; i++) {
+          if (i >= rows) { o += snprintf(e + o, sizeof e - (size_t)o, "%s0.0", i ? ", " : ""); continue; }
+          uint32_t row = (s[1] & ~0x1FFFu) | (uint32_t)(tok_num(s[1]) + i);
+          o += snprintf(e + o, sizeof e - (size_t)o, three ? "%sdot(%s.xyz, %s.xyz)" : "%sdot(%s, %s)", i ? ", " : "", S(0), src_of(row, 0));
+        }
+        snprintf(e + o, sizeof e - (size_t)o, ")");
+        break;
+      }
+      case 0: break;
+      default: once("vertex shader instruction", op); break;
+    }
+#undef S
+    if (e[0]) {
+      if (tok_type(d) == 3) emit("  a0 = int(floor((%s).x));\n", e);
+      else emit("  %s.%s = (%s).%s;\n", dst, mask_of(d), e, mask_of(d));
+    }
+    p += np;
+  }
+}
+// The stream layout of a vertex shader: where each input register's data is. Returns the number of entries.
+typedef struct Elem { uint8_t reg, stream, type; uint16_t offset; } Elem;
+static int vs_layout(const Shader *sh, Elem *out) {
+  int n = 0, stream = 0;
+  uint32_t offset = 0;
+  static const uint8_t bytes[8] = {4, 8, 12, 16, 4, 4, 4, 8};
+  for (uint32_t i = 0; i < sh->ndecl; i++) {
+    uint32_t t = sh->decl[i];
+    if (t == 0xFFFFFFFFu) break;
+    switch (t >> 29) {
+      case 1: stream = (int)(t & 15); offset = 0; break;
+      case 2:
+        if (t & 0x10000000u) { offset += 4 * ((t >> 16) & 15); break; }
+        if (n < 16) { out[n].reg = (uint8_t)(t & 15); out[n].stream = (uint8_t)stream; out[n].type = (uint8_t)((t >> 16) & 7); out[n].offset = (uint16_t)offset; n++; }
+        offset += bytes[(t >> 16) & 7];
+        break;
+      case 4: i += 4 * ((t >> 25) & 15); once("vertex shader declaration constants", t); break;
+      default: break;
+    }
+  }
+  return n;
+}
+
+// Pixel shaders 1.1 to 1.4.
+static void ps_sample(char *o, size_t cap, const Key *k, int stage, const char *coord) {
+  if (stage > 7 || !k->has_tex[stage]) snprintf(o, cap, "vec4(0.0, 0.0, 0.0, 1.0)");
+  else if (k->cube[stage]) snprintf(o, cap, "texture(u_tex%d, (%s).xyz)", stage, coord);
+  else snprintf(o, cap, "texture(u_tex%d, (%s).xy)", stage, coord);
+}
+static void ps_body(const Shader *sh, const Key *k) {
+  const uint32_t *p = sh->code + 1, *end = sh->code + sh->ncode;
+  int v14 = (sh->code[0] & 0xFF) >= 4, pads = 0, pad_stage[2] = {0, 0};
+  while (p < end) {
+    uint32_t op = *p & 0xFFFF;
+    if (op == 0xFFFF) break;
+    if (op == 0xFFFE) { p += 1 + ((*p >> 16) & 0x7FFF); continue; }
+    p++;
+    if (op == 0x51) { float f[4]; memcpy(f, p + 1, 16); emit("  c%d = vec4(%.9g, %.9g, %.9g, %.9g);\n", tok_num(p[0]) & 7, f[0], f[1], f[2], f[3]); p += 5; continue; }
+    int np = count_params(p, end);
+    if (!np) continue;
+    uint32_t d = p[0];
+    const uint32_t *s = p + 1;
+    int n = tok_num(d);
+    char dst[16], e[900], smp[300], crd[300];
+    snprintf(dst, sizeof dst, "%c%d", "rvct"[tok_type(d) & 3], n);
+#define S(i) src_of(s[i], 1)
+    e[0] = 0;
+    switch (op) {
+      case 1: snprintf(e, sizeof e, "%s", S(0)); break;
+      case 2: snprintf(e, sizeof e, "%s + %s", S(0), S(1)); break;
+      case 3: snprintf(e, sizeof e, "%s - %s", S(0), S(1)); break;
+      case 4: snprintf(e, sizeof e, "%s * %s + %s", S(0), S(1), S(2)); break;
+      case 5: snprintf(e, sizeof e, "%s * %s", S(0), S(1)); break;
+      case 8: snprintf(e, sizeof e, "vec4(dot(%s.xyz, %s.xyz))", S(0), S(1)); break;
+      case 9: snprintf(e, sizeof e, "vec4(dot(%s, %s))", S(0), S(1)); break;
+      case 18: snprintf(e, sizeof e, "mix(%s, %s, %s)", S(2), S(1), S(0)); break;
+      case 0x50: if (v14) snprintf(e, sizeof e, "mix(%s, %s, vec4(greaterThan(%s, vec4(0.5))))", S(2), S(1), S(0));
+                 else snprintf(e, sizeof e, "(r0.a > 0.5 ? %s : %s)", S(1), S(2));
+                 break;
+      case 0x58: snprintf(e, sizeof e, "mix(%s, %s, vec4(greaterThanEqual(%s, vec4(0.0))))", S(2), S(1), S(0)); break;
+      case 0x40: // texcoord tn / texcrd rn, tm: the coordinates themselves
+        if (np >= 2) emit("  %s = vec4((%s).xyz, 1.0);\n", dst, S(0)); else emit("  t%d = vec4(clamp(v_tc%d.xyz, 0.0, 1.0), 1.0);\n", n, n);
+        break;
+      case 0x41: emit("  if (any(lessThan(%s.xyz, vec3(0.0)))) discard;\n", v14 ? dst : (snprintf(crd, sizeof crd, "v_tc%d", n), crd)); break;
+      case 0x42: // tex tn / texld rn, src
+        if (np >= 2) {
+          int m = (int)((s[0] >> 24) & 15);
+          const char *c0 = src_of(s[0] & ~0x0F000000u, 1);
+          if (m == 9) snprintf(crd, sizeof crd, "(%s / max(%s.z, 1e-6))", c0, c0); else if (m == 10) snprintf(crd, sizeof crd, "(%s / max(%s.w, 1e-6))", c0, c0); else snprintf(crd, sizeof crd, "%s", c0);
+        } else snprintf(crd, sizeof crd, k->tcxf[n & 7] & 8 ? "(v_tc%d / v_tc%d.w)" : "v_tc%d", n, n);
+        ps_sample(smp, sizeof smp, k, n, crd);
+        emit("  %s = %s;\n", dst, smp);
+        break;
+      case 0x43: case 0x44: // texbem: offset the coordinates by another texture's (du, dv) through the stage's 2x2 matrix
+        snprintf(crd, sizeof crd, "(v_tc%d.xy + vec2(u_bem[%d].x * %s.x + u_bem[%d].z * %s.y, u_bem[%d].y * %s.x + u_bem[%d].w * %s.y))", n, n & 7, S(0), n & 7, S(0), n & 7, S(0), n & 7, S(0));
+        ps_sample(smp, sizeof smp, k, n, crd);
+        emit("  %s = %s;\n", dst, smp);
+        if (op == 0x44) once("pixel shader texbeml luminance", 0);
+        break;
+      case 0x45: snprintf(crd, sizeof crd, "%s.wx", S(0)); ps_sample(smp, sizeof smp, k, n, crd); emit("  %s = %s;\n", dst, smp); break;
+      case 0x46: snprintf(crd, sizeof crd, "%s.yz", S(0)); ps_sample(smp, sizeof smp, k, n, crd); emit("  %s = %s;\n", dst, smp); break;
+      case 0x52: snprintf(crd, sizeof crd, "%s.xyz", S(0)); ps_sample(smp, sizeof smp, k, n, crd); emit("  %s = %s;\n", dst, smp); break;
+      case 0x47: case 0x49: // matrix rows built up over two or three stages
+        if (pads < 2) { pad_stage[pads] = n; emit("  pad%d = dot(v_tc%d.xyz, %s.xyz);\n", pads, n, S(0)); pads++; }
+        break;
+      case 0x48: snprintf(crd, sizeof crd, "vec2(pad0, dot(v_tc%d.xyz, %s.xyz))", n, S(0)); ps_sample(smp, sizeof smp, k, n, crd); emit("  %s = %s;\n", dst, smp); pads = 0; break;
+      case 0x4A: snprintf(crd, sizeof crd, "vec3(pad0, pad1, dot(v_tc%d.xyz, %s.xyz))", n, S(0)); ps_sample(smp, sizeof smp, k, n, crd); emit("  %s = %s;\n", dst, smp); pads = 0; break;
+      case 0x56: emit("  %s = vec4(pad0, pad1, dot(v_tc%d.xyz, %s.xyz), 1.0);\n", dst, n, S(0)); pads = 0; break;
+      case 0x4C: case 0x4D: // reflect the eye vector about the per-pixel normal, then look up
+        emit("  {\n  vec3 nn = vec3(pad0, pad1, dot(v_tc%d.xyz, %s.xyz));\n", n, S(0));
+        if (op == 0x4C) emit("  vec3 ee = %s.xyz;\n", S(1)); else emit("  vec3 ee = vec3(v_tc%d.w, v_tc%d.w, v_tc%d.w);\n", pad_stage[0], pad_stage[1], n);
+        ps_sample(smp, sizeof smp, k, n, "(2.0 * dot(nn, ee) / max(dot(nn, nn), 1e-6) * nn - ee)");
+        emit("  %s = %s;\n  }\n", dst, smp);
+        pads = 0;
+        break;
+      case 0x55: emit("  %s = vec4(dot(v_tc%d.xyz, %s.xyz));\n", dst, n, S(0)); break;
+      case 0x53: snprintf(crd, sizeof crd, "vec2(dot(v_tc%d.xyz, %s.xyz), 0.0)", n, S(0)); ps_sample(smp, sizeof smp, k, n, crd); emit("  %s = %s;\n", dst, smp); break;
+      case 0: case 0xFFFD: break;
+      default: once("pixel shader instruction", op); break;
+    }
+#undef S
+    if (e[0]) {
+      uint32_t shift = (d >> 24) & 15;
+      const char *scale = shift == 1 ? " * 2.0" : shift == 2 ? " * 4.0" : shift == 3 ? " * 8.0" : shift == 15 ? " * 0.5" : shift == 14 ? " * 0.25" : "";
+      if (d & 0x00100000u) emit("  %s.%s = clamp((%s)%s, 0.0, 1.0).%s;\n", dst, mask_of(d), e, scale, mask_of(d));
+      else emit("  %s.%s = clamp((%s)%s, -8.0, 8.0).%s;\n", dst, mask_of(d), e, scale, mask_of(d));
+    }
+    p += np;
+  }
+}
+
+static const char *const position_out = // clip space: flip y (row 0 is the top), move by half a pixel, and take z from 0..w to -w..w
+  "  gl_Position = vec4(p.x + u_vp.z * 0.5 * p.w, -p.y + u_vp.w * 0.5 * p.w, p.z * 2.0 - p.w, p.w);\n";
+static void fog_out(const Key *k, const char *from_vertex) {
+  switch (k->fog) {
+    case 0: emit("  v_fog = 1.0;\n"); break;
+    case 1: emit("  v_fog = %s;\n", from_vertex); break;
+    case 2: emit("  v_fog = exp(-depth * u_fogp.z);\n"); break;
+    case 3: emit("  v_fog = exp(-(depth * u_fogp.z) * (depth * u_fogp.z));\n"); break;
+    default: emit("  v_fog = (u_fogp.y - depth) / max(u_fogp.y - u_fogp.x, 1e-6);\n"); break;
+  }
+}
+static void vertex_source(const Key *k) {
+  int nst = k->ps ? 6 : k->stages;
+  src_n = 0;
+  emit(GLSL_VERSION "uniform vec4 u_vp;\nuniform vec4 u_fogp;\nout vec4 v_dif;\nout vec4 v_spc;\nout float v_fog;\n");
+  for (int i = 0; i < 8; i++) emit("out vec4 v_tc%d;\n", i);
+  if (k->vs) { // one of the game's vertex shaders
+    const Shader *sh = &d3d_vshaders[k->vs >> 1];
+    Elem el[16];
+    int ne = vs_layout(sh, el);
+    uint8_t colour[16] = {0};
+    for (int i = 0; i < ne; i++) if (el[i].type == 4) colour[el[i].reg] = 1;
+    for (int i = 0; i < 16; i++) emit("layout(location=%d) in vec4 in%d;\n", i, i);
+    emit("uniform vec4 c[96];\n"
+         "float rcp1(float x) { return x == 0.0 ? 1e30 : 1.0 / x; }\nfloat rsq1(float x) { return x == 0.0 ? 1e30 : inversesqrt(abs(x)); }\n"
+         "vec4 lit4(vec4 s) { return vec4(1.0, max(s.x, 0.0), s.x > 0.0 ? pow(max(s.y, 0.0), clamp(s.w, -127.9961, 127.9961)) : 0.0, 1.0); }\n"
+         "void main() {\n  int a0 = 0;\n  vec4 oPos = vec4(0.0, 0.0, 0.0, 1.0), oFog = vec4(1.0), oPts = vec4(1.0), oD0 = vec4(1.0), oD1 = vec4(0.0);\n");
+    for (int i = 0; i < 8; i++) emit("  vec4 oT%d = vec4(0.0, 0.0, 0.0, 1.0);\n", i);
+    for (int i = 0; i < 12; i++) emit("  vec4 r%d = vec4(0.0);\n", i);
+    for (int i = 0; i < 16; i++) emit("  vec4 i%d = in%d%s;\n", i, i, colour[i] ? ".bgra" : "");
+    vs_body(sh);
+    emit("  vec4 p = oPos;\n  float depth = p.w;\n%s  v_dif = clamp(oD0, 0.0, 1.0);\n  v_spc = clamp(oD1, 0.0, 1.0);\n", position_out);
+    for (int i = 0; i < 8; i++) emit("  v_tc%d = oT%d;\n", i, i);
+    fog_out(k, "oFog.x");
+    emit("}\n");
+    return;
+  }
+  uint32_t fvf = k->fvf, pos = fvf & 0xE;
+  int rhw = pos == 4, ntex = (int)((fvf >> 8) & 15), has_n = (fvf & 0x10) != 0, has_d = (fvf & 0x40) != 0, has_s = (fvf & 0x80) != 0;
+  emit("layout(location=0) in vec4 a_pos;\nlayout(location=1) in vec3 a_nrm;\nlayout(location=2) in vec4 a_dif;\nlayout(location=3) in vec4 a_spc;\n");
+  for (int i = 0; i < 8; i++) emit("layout(location=%d) in vec4 a_tc%d;\n", 4 + i, i);
+  emit("uniform mat4 u_wvp;\nuniform mat4 u_wv;\nuniform mat4 u_texmat[8];\nuniform vec4 u_mat[4];\nuniform float u_mpow;\nuniform vec4 u_amb;\n"
+       "uniform vec4 u_ldif[8];\nuniform vec4 u_lspc[8];\nuniform vec4 u_lamb[8];\nuniform vec4 u_lpos[8];\nuniform vec4 u_ldir[8];\nuniform vec4 u_latt[8];\nuniform vec4 u_lspot[8];\n"
+       "void main() {\n");
+  if (rhw) // screen coordinates: x, y in pixels of the target, z in 0..1, 1/w for perspective
+    emit("  float depth = a_pos.w != 0.0 ? 1.0 / a_pos.w : 1.0;\n"
+         "  gl_Position = vec4((a_pos.x + 0.5 - u_vp.x) * u_vp.z - 1.0, (a_pos.y + 0.5 - u_vp.y) * u_vp.w - 1.0, a_pos.z * 2.0 - 1.0, 1.0) * depth;\n"
+         "  vec3 P = vec3(0.0);\n  vec3 N = vec3(0.0);\n");
+  else
+    emit("  vec4 p = u_wvp * vec4(a_pos.xyz, 1.0);\n  float depth = p.w;\n%s"
+         "  vec3 P = (u_wv * vec4(a_pos.xyz, 1.0)).xyz;\n  vec3 N = %s;\n", position_out, has_n ? "normalize(mat3(u_wv) * a_nrm)" : "vec3(0.0)");
+  emit("  vec4 dif = %s;\n  vec4 spc = %s;\n", has_d ? "a_dif.bgra" : "vec4(1.0)", has_s ? "a_spc.bgra" : "vec4(0.0)");
+  if (k->lighting && !rhw) {
+    static const char *const names[4] = {"md", "ms", "ma", "me"};
+    for (int i = 0; i < 4; i++) {
+      int from = k->colorvertex ? k->src[i] : 0;
+      emit("  vec4 %s = %s;\n", names[i], from == 1 && has_d ? "dif" : from == 2 && has_s ? "spc" : i == 0 ? "u_mat[0]" : i == 1 ? "u_mat[2]" : i == 2 ? "u_mat[1]" : "u_mat[3]");
+    }
+    emit("  vec3 la = u_amb.rgb, ld = vec3(0.0), ls = vec3(0.0);\n");
+    if (k->nlights) {
+      emit("  for (int i = 0; i < %d; i++) {\n    vec3 L;\n    float att = 1.0;\n"
+           "    if (u_lpos[i].w == 3.0) L = -u_ldir[i].xyz;\n"
+           "    else {\n      L = u_lpos[i].xyz - P;\n      float dist = length(L);\n      L /= max(dist, 1e-6);\n"
+           "      att = dist > u_ldir[i].w ? 0.0 : 1.0 / max(u_latt[i].x + u_latt[i].y * dist + u_latt[i].z * dist * dist, 1e-6);\n"
+           "      if (u_lpos[i].w == 2.0) att *= pow(clamp((dot(-L, u_ldir[i].xyz) - u_lspot[i].y) / max(u_lspot[i].x - u_lspot[i].y, 1e-6), 0.0, 1.0), u_latt[i].w);\n"
+           "    }\n    la += att * u_lamb[i].rgb;\n    float nl = max(dot(N, L), 0.0);\n    ld += att * nl * u_ldif[i].rgb;\n", k->nlights);
+      if (k->specular_on) emit("    if (nl > 0.0) ls += att * pow(max(dot(N, normalize(L + normalize(-P))), 0.0), max(u_mpow, 1e-3)) * u_lspc[i].rgb;\n");
+      emit("  }\n");
+    }
+    emit("  dif = vec4(clamp(me.rgb + ma.rgb * la + md.rgb * ld, 0.0, 1.0), md.a);\n  spc = vec4(clamp(ms.rgb * ls, 0.0, 1.0), spc.a);\n");
+  }
+  emit("  v_dif = dif;\n  v_spc = spc;\n");
+  for (int s = 0; s < 8; s++) {
+    if (s >= nst) { emit("  v_tc%d = vec4(0.0, 0.0, 0.0, 1.0);\n", s); continue; }
+    int idx = k->tci[s] & 7, count = k->tcxf[s] & 7, size = idx < ntex ? "\2\3\4\1"[(fvf >> (16 + 2 * idx)) & 3] : 0;
+    char in[64];
+    if (k->tcgen[s] == 1) snprintf(in, sizeof in, "vec4(N, 1.0)");
+    else if (k->tcgen[s] == 2) snprintf(in, sizeof in, "vec4(P, 1.0)");
+    else if (k->tcgen[s] == 3) snprintf(in, sizeof in, "vec4(reflect(normalize(P), N), 1.0)");
+    else if (!count || size == 0 || size == 4) snprintf(in, sizeof in, "a_tc%d", idx);
+    else if (size == 1) snprintf(in, sizeof in, "vec4(a_tc%d.x, 1.0, 0.0, 0.0)", idx); // Direct3D puts the 1 right after the last coordinate
+    else if (size == 2) snprintf(in, sizeof in, "vec4(a_tc%d.xy, 1.0, 0.0)", idx);
+    else snprintf(in, sizeof in, "vec4(a_tc%d.xyz, 1.0)", idx);
+    if (!count) { emit("  v_tc%d = %s;\n", s, in); continue; }
+    emit("  { vec4 t = u_texmat[%d] * %s;\n", s, in);
+    if (k->tcxf[s] & 8) emit("  v_tc%d = vec4(t.xyz, t.%c); }\n", s, "xxyzw"[count]); // the last coordinate divides the others
+    else emit("  v_tc%d = vec4(t.xyz, 1.0); }\n", s);
+  }
+  fog_out(k, "spc.a");
+  emit("}\n");
+}
+static void fragment_source(const Key *k) {
+  int nst = k->ps ? 6 : k->stages;
+  src_n = 0;
+  emit(GLSL_VERSION "in vec4 v_dif;\nin vec4 v_spc;\nin float v_fog;\nuniform vec4 u_tfactor;\nuniform float u_alpharef;\nuniform vec4 u_fogc;\nuniform vec4 pc[8];\nuniform vec4 u_bem[8];\nout vec4 o_colour;\n");
+  for (int i = 0; i < 8; i++) emit("in vec4 v_tc%d;\n", i);
+  for (int i = 0; i < nst; i++) if (k->has_tex[i]) emit("uniform %s u_tex%d;\n", k->cube[i] ? "samplerCube" : "sampler2D", i);
+  emit("void main() {\n  vec4 cur = v_dif;\n  vec4 tmp = vec4(0.0);\n");
+  if (k->ps) {
+    emit("  vec4 v0 = v_dif, v1 = v_spc;\n  float pad0 = 0.0, pad1 = 0.0;\n");
+    for (int i = 0; i < 6; i++) emit("  vec4 r%d = vec4(0.0), t%d = v_tc%d;\n", i, i, i);
+    for (int i = 0; i < 8; i++) emit("  vec4 c%d = pc[%d];\n", i, i);
+    ps_body(&d3d_pshaders[k->ps >> 1], k);
+    emit("  cur = clamp(r0, 0.0, 1.0);\n");
+  } else {
+    for (int s = 0; s < k->stages; s++) {
+      if (!k->has_tex[s]) emit("  vec4 tex%d = vec4(1.0);\n", s); // a stage without a texture reads as white
+      else if (k->cube[s]) emit("  vec4 tex%d = texture(u_tex%d, v_tc%d.xyz);\n", s, s, s);
+      else if (k->tcxf[s] & 8) emit("  vec4 tex%d = texture(u_tex%d, v_tc%d.xy / v_tc%d.w);\n", s, s, s, s);
+      else emit("  vec4 tex%d = texture(u_tex%d, v_tc%d.xy);\n", s, s, s);
+      const char *dst = k->result_temp[s] ? "tmp" : "cur";
+      emit("  {\n  vec4 r = %s;\n", dst);
+      emit_op("r", "rgb", k->op[s][0], k, s, 0);
+      if (k->op[s][1] != 1) emit_op("r", "a", k->op[s][1], k, s, 1);
+      emit("  %s = r;\n  }\n", dst);
+    }
+    if (k->spec_add) emit("  cur.rgb += v_spc.rgb;\n");
+  }
   static const char *const cmp[9] = {0, "true", ">=", "!=", ">", "<=", "==", "<", 0}; // discard when the test fails
   if (k->alpha_func == 1) emit("  discard;\n");
   else if (k->alpha_func >= 2 && k->alpha_func <= 7) emit("  if (cur.a %s u_alpharef) discard;\n", cmp[k->alpha_func]);
+  if (k->fog) emit("  cur.rgb = mix(u_fogc.rgb, cur.rgb, clamp(v_fog, 0.0, 1.0));\n");
   emit("  o_colour = cur;\n}\n");
+}
+static Program *program_for(const Key *k) {
+  static int hash[4096]; // index + 1 into programs
+  uint32_t h = 2166136261u;
+  for (size_t i = 0; i < sizeof *k; i++) h = (h ^ ((const uint8_t *)k)[i]) * 16777619u;
+  for (uint32_t i = h & 4095;; i = (i + 1) & 4095) {
+    if (!hash[i]) {
+      if (program_n == 1024) { fprintf(stderr, "gfx: too many shader combinations\n"); exit(2); }
+      hash[i] = program_n + 1;
+      break;
+    }
+    if (!memcmp(&programs[hash[i] - 1].key, k, sizeof *k)) return &programs[hash[i] - 1];
+  }
+  Program *p = &programs[program_n++];
+  p->key = *k;
+  vertex_source(k);
+  GLuint vs = compile(GL_VERTEX_SHADER, src);
+  fragment_source(k);
   GLuint fs = compile(GL_FRAGMENT_SHADER, src);
   p->id = glCreateProgram();
   glAttachShader(p->id, vs);
@@ -465,11 +836,13 @@ static Program *program_for(const Key *k) {
   glGetProgramiv(p->id, GL_LINK_STATUS, &ok);
   if (!ok) { char log[2000]; glGetProgramInfoLog(p->id, sizeof log, 0, log); fprintf(stderr, "gfx: program failed to link: %s\n", log); exit(2); }
   glUseProgram(p->id);
-  for (int i = 0; i < k->stages; i++) { char n[16]; snprintf(n, sizeof n, "u_tex%d", i); glUniform1i(glGetUniformLocation(p->id, n), i); }
-  p->u_vp = glGetUniformLocation(p->id, "u_vp");
-  p->u_wvp = glGetUniformLocation(p->id, "u_wvp");
-  p->u_tfactor = glGetUniformLocation(p->id, "u_tfactor");
-  p->u_alpharef = glGetUniformLocation(p->id, "u_alpharef");
+  for (int i = 0; i < 8; i++) { char n[16]; snprintf(n, sizeof n, "u_tex%d", i); GLint l = glGetUniformLocation(p->id, n); if (l >= 0) glUniform1i(l, i); }
+#define U(name) p->name = glGetUniformLocation(p->id, #name)
+  U(u_vp); U(u_wvp); U(u_wv); U(u_tfactor); U(u_alpharef); U(u_fogc); U(u_fogp); U(u_texmat); U(u_bem); U(u_mat); U(u_mpow); U(u_amb);
+  U(u_ldif); U(u_lspc); U(u_lamb); U(u_lpos); U(u_ldir); U(u_latt); U(u_lspot);
+#undef U
+  p->u_c = glGetUniformLocation(p->id, "c");
+  p->u_pc = glGetUniformLocation(p->id, "pc");
   return p;
 }
 
@@ -483,18 +856,71 @@ static GLenum blend(uint32_t b) {
   once("blend factor", b);
   return GL_ONE;
 }
+// Render targets: one framebuffer object per (colour surface, depth surface) pair the game uses.
+static struct Target { int rt, ds; GLuint fbo; } targets[64];
+static int target_n, cur_w, cur_h;
+static void targets_drop(void) {
+  for (int i = 0; i < target_n; i++) glDeleteFramebuffers(1, &targets[i].fbo);
+  target_n = 0;
+}
+static GLuint target_fbo(int rt, int ds) {
+  cur_w = (int)d3d_res[rt].w; cur_h = (int)d3d_res[rt].h;
+  if (rt == d3d_st.backbuffer && (ds == d3d_st.depth || ds < 0)) return fbo; // without a depth buffer the depth test is off anyway
+  for (int i = 0; i < target_n; i++) if (targets[i].rt == rt && targets[i].ds == ds) return targets[i].fbo;
+  if (target_n == 64) targets_drop();
+  struct Target *t = &targets[target_n++];
+  t->rt = rt; t->ds = ds;
+  glGenFramebuffers(1, &t->fbo);
+  glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+  Res *s = &d3d_res[rt];
+  if (rt == d3d_st.backbuffer) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, fbo_colour, 0);
+  else if (s->parent >= 0) { // a level of a texture
+    Res *tex = &d3d_res[s->parent];
+    int sub = 0, n = (int)(tex->levels * (tex->kind == K_CUBE ? 6 : 1));
+    while (sub < n && tex->subs[sub] != rt) sub++;
+    GLuint id = texture_for(s->parent);
+    if (tex->kind == K_CUBE) glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_CUBE_MAP_POSITIVE_X + (GLenum)(sub / (int)tex->levels), id, sub % (int)tex->levels);
+    else glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, id, sub);
+  } else { // a render target surface of its own
+    GLRes *g = glres_at(rt);
+    if (!g->valid) {
+      glGenTextures(1, &g->id); g->valid = 1; g->tag = 1;
+      glBindTexture(GL_TEXTURE_2D, g->id);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)s->w, (GLsizei)s->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+      glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, 0);
+    }
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, g->id, 0);
+  }
+  if (ds == d3d_st.depth) glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fbo_depth);
+  else if (ds >= 0) {
+    GLRes *g = glres_at(ds);
+    if (!g->valid) {
+      glGenRenderbuffers(1, &g->id); g->valid = 1; g->tag = 4;
+      glBindRenderbuffer(GL_RENDERBUFFER, g->id);
+      glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, (GLsizei)d3d_res[ds].w, (GLsizei)d3d_res[ds].h);
+    }
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, g->id);
+  }
+  GLenum st = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+  if (st != GL_FRAMEBUFFER_COMPLETE) once("incomplete render target", st);
+  return t->fbo;
+}
+static void bind_target(void) { glBindFramebuffer(GL_FRAMEBUFFER, target_fbo(d3d_st.rt, d3d_st.ds)); }
 static void viewport(uint32_t vp[6]) {
   memcpy(vp, d3d_dev.viewport, 24);
-  if (!vp[2] || !vp[3]) { vp[0] = vp[1] = 0; vp[2] = (uint32_t)tw; vp[3] = (uint32_t)th; }
+  if (!vp[2] || !vp[3]) { vp[0] = vp[1] = 0; vp[2] = (uint32_t)cur_w; vp[3] = (uint32_t)cur_h; }
+}
+static GLenum stencil_op(uint32_t o) {
+  switch (o) { case 2: return GL_ZERO; case 3: return GL_REPLACE; case 4: return GL_INCR; case 5: return GL_DECR; case 6: return GL_INVERT; case 7: return GL_INCR_WRAP; case 8: return GL_DECR_WRAP; }
+  return GL_KEEP;
 }
 static void apply_state(void) {
   const uint32_t *r = d3d_dev.rs;
   uint32_t vp[6];
   float minz, maxz;
+  bind_target();
   viewport(vp);
   memcpy(&minz, &vp[4], 4); memcpy(&maxz, &vp[5], 4);
-  if (d3d_st.rt != d3d_st.backbuffer) once("render target other than the back buffer", (uint32_t)d3d_st.rt);
-  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
   glViewport((GLint)vp[0], (GLint)vp[1], (GLsizei)vp[2], (GLsizei)vp[3]);
 #ifdef __EMSCRIPTEN__
   glDepthRangef(minz, maxz);
@@ -503,6 +929,7 @@ static void apply_state(void) {
 #endif
   if (r[7] && d3d_st.ds >= 0) { glEnable(GL_DEPTH_TEST); glDepthFunc(GL_NEVER + (r[23] ? r[23] - 1 : 7)); glDepthMask(r[14] != 0); }
   else glDisable(GL_DEPTH_TEST); // also means no depth writes, as in Direct3D
+  if (r[47]) { glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(-(float)r[47], -(float)r[47]); } else glDisable(GL_POLYGON_OFFSET_FILL);
   if (r[27]) {
     glEnable(GL_BLEND);
     uint32_t sb = r[19], db = r[20];
@@ -515,15 +942,20 @@ static void apply_state(void) {
   else glDisable(GL_CULL_FACE);
   glColorMask((r[168] & 1) != 0, (r[168] & 2) != 0, (r[168] & 4) != 0, (r[168] & 8) != 0);
   glDisable(GL_SCISSOR_TEST);
-  if (r[52]) once("stencil test", r[52]);
-  if (r[28]) once("fog", r[28]);
+  if (r[52] && d3d_st.ds >= 0) {
+    glEnable(GL_STENCIL_TEST);
+    glStencilFunc(GL_NEVER + (r[56] ? r[56] - 1 : 7), (GLint)r[57], r[58]);
+    glStencilOp(stencil_op(r[53]), stencil_op(r[54]), stencil_op(r[55]));
+    glStencilMask(r[59]);
+  } else glDisable(GL_STENCIL_TEST);
+  if (r[152]) once("clip planes", r[152]);
 }
 
 void gfx_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t colour, float z, uint32_t stencil) {
   if (!init()) return;
   uint32_t vp[6];
+  bind_target();
   viewport(vp);
-  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
   glColorMask(1, 1, 1, 1);
   glDepthMask(1);
   glStencilMask(0xFF);
@@ -534,7 +966,7 @@ void gfx_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t colour, 
   glClearDepth(z);
 #endif
   glClearStencil((GLint)stencil);
-  GLbitfield mask = (flags & 1 ? GL_COLOR_BUFFER_BIT : 0) | (flags & 2 ? GL_DEPTH_BUFFER_BIT : 0) | (flags & 4 ? GL_STENCIL_BUFFER_BIT : 0);
+  GLbitfield mask = (flags & 1 ? GL_COLOR_BUFFER_BIT : 0) | (d3d_st.ds >= 0 ? (flags & 2 ? GL_DEPTH_BUFFER_BIT : 0) | (flags & 4 ? GL_STENCIL_BUFFER_BIT : 0) : 0);
   glEnable(GL_SCISSOR_TEST);
   if (!count || !rects) { glScissor((GLint)vp[0], (GLint)vp[1], (GLsizei)vp[2], (GLsizei)vp[3]); glClear(mask); }
   for (uint32_t i = 0; rects && i < count; i++) {
@@ -547,15 +979,13 @@ void gfx_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t colour, 
 
 // ---- drawing -------------------------------------------------------------------------------------------------
 static void matmul(float *o, const float *a, const float *b) { // o = a * b, row-major as Direct3D stores them
-  float r[16];
   for (int i = 0; i < 4; i++)
-    for (int j = 0; j < 4; j++) { float s = 0; for (int k = 0; k < 4; k++) s += a[4 * i + k] * b[4 * k + j]; r[4 * i + j] = s; }
-  memcpy(o, r, 64);
+    for (int j = 0; j < 4; j++) o[4 * i + j] = a[4 * i] * b[j] + a[4 * i + 1] * b[4 + j] + a[4 * i + 2] * b[8 + j] + a[4 * i + 3] * b[12 + j];
 }
 static GLuint buffer_for(int i, GLenum target) {
   Res *b = &d3d_res[i];
   GLRes *g = glres_at(i);
-  if (!g->valid) { glGenBuffers(1, &g->id); g->valid = 1; g->version = ~b->version; }
+  if (!g->valid) { glGenBuffers(1, &g->id); g->valid = 1; g->tag = 3; g->version = ~b->version; }
   glBindBuffer(target, g->id);
   if (g->version != b->version) {
     g->version = b->version;
@@ -564,60 +994,132 @@ static GLuint buffer_for(int i, GLenum target) {
   }
   return g->id;
 }
+static void light_uniforms(const Program *p, const Key *k) {
+  float dif[8][4], spc[8][4], amb[8][4], pos[8][4], dir[8][4], att[8][4], spot[8][4];
+  const float *V = d3d_dev.xf[2];
+  int n = 0;
+  for (int i = 0; i < 64 && n < k->nlights; i++) {
+    const Light *l = &d3d_dev.lights[i];
+    if (!l->used || !l->on) continue;
+    uint32_t type;
+    float f[25];
+    memcpy(&type, l->data, 4); memcpy(f, l->data + 4, 100); // diffuse 0, specular 4, ambient 8, position 12, direction 15, range 18, falloff 19, attenuation 20, theta 23, phi 24
+    memcpy(dif[n], f, 16); memcpy(spc[n], f + 4, 16); memcpy(amb[n], f + 8, 16);
+    for (int j = 0; j < 3; j++) pos[n][j] = f[12] * V[j] + f[13] * V[4 + j] + f[14] * V[8 + j] + V[12 + j];
+    pos[n][3] = (float)type;
+    float d[3], len = 0;
+    for (int j = 0; j < 3; j++) { d[j] = f[15] * V[j] + f[16] * V[4 + j] + f[17] * V[8 + j]; len += d[j] * d[j]; }
+    len = len > 0 ? 1.0f / sqrtf(len) : 0;
+    for (int j = 0; j < 3; j++) dir[n][j] = d[j] * len;
+    dir[n][3] = f[18];
+    att[n][0] = f[20]; att[n][1] = f[21]; att[n][2] = f[22]; att[n][3] = f[19];
+    spot[n][0] = cosf(f[23] * 0.5f); spot[n][1] = cosf(f[24] * 0.5f); spot[n][2] = spot[n][3] = 0;
+    n++;
+  }
+  if (!n) return;
+  glUniform4fv(p->u_ldif, n, dif[0]); glUniform4fv(p->u_lspc, n, spc[0]); glUniform4fv(p->u_lamb, n, amb[0]); glUniform4fv(p->u_lpos, n, pos[0]);
+  glUniform4fv(p->u_ldir, n, dir[0]); glUniform4fv(p->u_latt, n, att[0]); glUniform4fv(p->u_lspot, n, spot[0]);
+}
+static GLenum bind_texture(int stage, int res) { // returns the GL target, or 0
+  Res *t = &d3d_res[res];
+  if (t->kind != K_TEXTURE && t->kind != K_CUBE) { once("texture kind", t->kind); return 0; }
+  glActiveTexture(GL_TEXTURE0 + (GLenum)stage);
+  if (!texture_for(res)) return 0;
+  GLenum target = t->kind == K_CUBE ? GL_TEXTURE_CUBE_MAP : GL_TEXTURE_2D;
+  sampler(target, (uint32_t)stage, t->levels > 1 && ((t->usage & 1) == 0) && d3d_res[t->subs[1]].mem);
+  return target;
+}
 
 void gfx_draw(const DrawCall *d) {
   if (!init()) return;
-  uint32_t fvf = d3d_st.vshader;
-  if (fvf & 1) { once("vertex shader program", fvf); return; }
-  if (d3d_st.pshader) { once("pixel shader program", d3d_st.pshader); return; }
-  uint32_t pos = fvf & 0xE;
-  if (pos != 2 && pos != 4) { once("vertex blending format", fvf); return; }
+  uint32_t vsh = d3d_st.vshader, fvf = vsh & 1 ? 0 : vsh;
   const uint32_t *r = d3d_dev.rs;
-  if (pos == 2 && r[137] && (fvf & 0x10)) once("lighting", 1);
+  if ((vsh & 1) && ((vsh >> 1) >= (uint32_t)d3d_vshader_n || !d3d_vshaders[vsh >> 1].live)) { once("vertex shader not present", vsh); return; }
+  if (d3d_st.pshader && ((d3d_st.pshader >> 1) >= (uint32_t)d3d_pshader_n || !d3d_pshaders[d3d_st.pshader >> 1].live)) { once("pixel shader not present", d3d_st.pshader); return; }
+  uint32_t pos = fvf & 0xE;
+  if (!(vsh & 1) && pos > 4 && r[151]) once("vertex blending", r[151]);
 
-  // what the shader must do
+  // what the shaders must do
   Key k;
   memset(&k, 0, sizeof k);
-  k.rhw = pos == 4;
-  k.diffuse = (fvf & 0x40) != 0;
-  k.specular = (fvf & 0x80) != 0;
-  k.ntex = (uint8_t)((fvf >> 8) & 15);
-  k.spec_add = r[29] != 0;
-  k.alpha_func = r[15] ? (uint8_t)r[25] : 8;
-  for (int s = 0; s < 8; s++) {
-    const uint32_t *t = d3d_dev.tss[s];
-    if (t[1] <= 1) break; // COLOROP disable ends the cascade
-    k.stages = (uint8_t)(s + 1);
-    k.op[s][0] = (uint8_t)t[1]; k.op[s][1] = (uint8_t)t[4];
-    k.arg[s][0] = (uint8_t)t[2]; k.arg[s][1] = (uint8_t)t[3]; k.arg[s][2] = (uint8_t)t[26];
-    k.arg[s][3] = (uint8_t)t[5]; k.arg[s][4] = (uint8_t)t[6]; k.arg[s][5] = (uint8_t)t[27];
-    k.has_tex[s] = d3d_st.tex[s] >= 0;
-    k.tci[s] = (uint8_t)(t[11] & 0xFFFF);
-    if (t[11] >> 16) once("generated texture coordinates", t[11]);
-    if (t[24] & 0xFF) once("texture coordinate transform", t[24]);
-    k.result_temp[s] = t[28] == 5;
+  k.vs = vsh & 1 ? vsh : 0;
+  k.fvf = fvf;
+  k.ps = d3d_st.pshader;
+  int nlights = 0;
+  if (!k.vs && pos != 4 && r[137]) {
+    k.lighting = 1;
+    for (int i = 0; i < 64 && nlights < 8; i++) if (d3d_dev.lights[i].used && d3d_dev.lights[i].on) nlights++;
+    k.nlights = (uint8_t)nlights;
+    k.colorvertex = r[141] != 0;
+    k.src[0] = (uint8_t)r[145]; k.src[1] = (uint8_t)r[146]; k.src[2] = (uint8_t)r[147]; k.src[3] = (uint8_t)r[148];
+    k.specular_on = r[29] != 0;
   }
+  if (r[28]) { uint32_t mode = r[35] ? r[35] : k.vs ? 0 : r[140]; k.fog = (uint8_t)(mode ? mode + 1 : 1); }
+  k.alpha_func = r[15] ? (uint8_t)r[25] : 8;
+  int nst = k.ps ? 6 : 8;
+  for (int s = 0; s < nst; s++) {
+    const uint32_t *t = d3d_dev.tss[s];
+    if (!k.ps) {
+      if (t[1] <= 1) break; // COLOROP disable ends the cascade
+      k.stages = (uint8_t)(s + 1);
+      k.op[s][0] = (uint8_t)t[1]; k.op[s][1] = (uint8_t)t[4];
+      k.arg[s][0] = (uint8_t)t[2]; k.arg[s][1] = (uint8_t)t[3]; k.arg[s][2] = (uint8_t)t[26];
+      k.arg[s][3] = (uint8_t)t[5]; k.arg[s][4] = (uint8_t)t[6]; k.arg[s][5] = (uint8_t)t[27];
+      k.result_temp[s] = t[28] == 5;
+    }
+    if (d3d_st.tex[s] >= 0) {
+      int kind = d3d_res[d3d_st.tex[s]].kind;
+      k.has_tex[s] = kind == K_TEXTURE || kind == K_CUBE;
+      k.cube[s] = kind == K_CUBE;
+      if (!k.has_tex[s]) once("texture kind", (uint32_t)kind);
+    }
+    if (!k.vs) {
+      k.tci[s] = (uint8_t)(t[11] & 7);
+      k.tcgen[s] = (uint8_t)((t[11] >> 16) & 3);
+      uint32_t count = t[24] & 0xFF;
+      if (count > 4) count = 0;
+      k.tcxf[s] = (uint8_t)(count | ((t[24] & 256) && count ? 8 : 0));
+    } else if (t[24] & 256) k.tcxf[s] = 8;
+  }
+  k.spec_add = !k.ps && r[29] != 0;
   Program *p = program_for(&k);
   apply_state();
   glUseProgram(p->id);
   uint32_t vp[6];
   viewport(vp);
-  if (k.rhw) glUniform4f(p->u_vp, (float)vp[0], (float)vp[1], 2.0f / (float)vp[2], 2.0f / (float)vp[3]);
-  else {
+  if (!k.vs && pos == 4) glUniform4f(p->u_vp, (float)vp[0], (float)vp[1], 2.0f / (float)vp[2], 2.0f / (float)vp[3]);
+  else glUniform4f(p->u_vp, 0, 0, 2.0f / (float)vp[2], 2.0f / (float)vp[3]);
+  if (k.vs) glUniform4fv(p->u_c, 96, d3d_st.vconst[0]);
+  else if (pos != 4) {
     float wv[16], wvp[16];
     matmul(wv, d3d_dev.xf[256], d3d_dev.xf[2]); // world * view
     matmul(wvp, wv, d3d_dev.xf[3]);             // * projection
-    glUniform4f(p->u_vp, 0, 0, 2.0f / (float)vp[2], 2.0f / (float)vp[3]);
     glUniformMatrix4fv(p->u_wvp, 1, GL_FALSE, wvp); // Direct3D rows become GL columns, so "matrix * vector" in the shader is "vector * matrix" in Direct3D
+    glUniformMatrix4fv(p->u_wv, 1, GL_FALSE, wv);
+    if (k.lighting) {
+      float m[4][4], power;
+      memcpy(m, d3d_dev.material, 64); memcpy(&power, d3d_dev.material + 64, 4); // diffuse, ambient, specular, emissive
+      glUniform4fv(p->u_mat, 4, m[0]);
+      glUniform1f(p->u_mpow, power);
+      glUniform4f(p->u_amb, ((r[139] >> 16) & 255) / 255.0f, ((r[139] >> 8) & 255) / 255.0f, (r[139] & 255) / 255.0f, 1);
+      light_uniforms(p, &k);
+    }
+  }
+  if (!k.vs && p->u_texmat >= 0) glUniformMatrix4fv(p->u_texmat, 8, GL_FALSE, d3d_dev.xf[16]);
+  if (k.ps) {
+    glUniform4fv(p->u_pc, 8, d3d_st.pconst[0]);
+    if (p->u_bem >= 0) { float b[8][4]; for (int s = 0; s < 8; s++) memcpy(b[s], &d3d_dev.tss[s][7], 16); glUniform4fv(p->u_bem, 8, b[0]); }
+  }
+  if (k.fog) {
+    float fp[3];
+    memcpy(fp, &r[36], 8); memcpy(fp + 2, &r[38], 4);
+    glUniform4f(p->u_fogc, ((r[34] >> 16) & 255) / 255.0f, ((r[34] >> 8) & 255) / 255.0f, (r[34] & 255) / 255.0f, 1);
+    glUniform4f(p->u_fogp, fp[0], fp[1], fp[2], 0);
   }
   uint32_t tf = r[60];
   glUniform4f(p->u_tfactor, ((tf >> 16) & 255) / 255.0f, ((tf >> 8) & 255) / 255.0f, (tf & 255) / 255.0f, (tf >> 24) / 255.0f);
   glUniform1f(p->u_alpharef, (r[24] & 255) / 255.0f);
-  for (int s = 0; s < k.stages; s++) {
-    if (!k.has_tex[s]) continue;
-    glActiveTexture(GL_TEXTURE0 + (GLenum)s);
-    if (texture_for(d3d_st.tex[s])) sampler((uint32_t)s, d3d_res[d3d_st.tex[s]].levels > 1 && d3d_res[d3d_res[d3d_st.tex[s]].subs[1]].mem);
-  }
+  for (int s = 0; s < 8; s++) if (k.has_tex[s] && (k.ps || s < k.stages)) bind_texture(s, d3d_st.tex[s]);
 
   // vertices
   uint32_t nv = 0;
@@ -631,64 +1133,86 @@ void gfx_draw(const DrawCall *d) {
     case 6: mode = GL_TRIANGLE_FAN; nv = d->prims + 2; break;
     default: once("primitive type", d->type); return;
   }
-  uint32_t stride, base = 0; // base: byte offset of vertex 0 in the bound buffer
-  int indexed = d->kind == DRAW_INDEXED || d->kind == DRAW_INDEXED_UP;
-  if (d->kind == DRAW_UP || d->kind == DRAW_INDEXED_UP) {
-    stride = d->stride;
+  int indexed = d->kind == DRAW_INDEXED || d->kind == DRAW_INDEXED_UP, user = d->kind == DRAW_UP || d->kind == DRAW_INDEXED_UP;
+  static uint32_t enabled; // attribute arrays switched on by the last draw
+  uint32_t want = 0;
+#define ATTR(loc, n, type, norm, stride, offset) do { glEnableVertexAttribArray((GLuint)(loc)); glVertexAttribPointer((GLuint)(loc), (n), (type), (norm), (GLsizei)(stride), (void *)(uintptr_t)(offset)); want |= 1u << (loc); } while (0)
+  if (user) {
     uint32_t count = indexed ? d->min_index + d->nverts : nv;
     glBindBuffer(GL_ARRAY_BUFFER, stream_vbo);
-    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * stride), MEM + d->data, GL_STREAM_DRAW);
-  } else {
-    if (d3d_st.vb[0] < 0) return;
-    stride = d3d_st.stride[0];
-    buffer_for(d3d_st.vb[0], GL_ARRAY_BUFFER);
-    if (indexed) base = d3d_st.base_index * stride;
+    glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * d->stride), MEM + d->data, GL_STREAM_DRAW);
   }
-  { // where this lands on screen (top-left corner), so a scripted click can follow the game's pointer
-    uint32_t va = 0, n = nv;
-    if (d->kind == DRAW_UP || d->kind == DRAW_INDEXED_UP) va = d->data + (indexed ? d->min_index * stride : 0);
-    else if (d3d_res[d3d_st.vb[0]].mem) va = d3d_res[d3d_st.vb[0]].mem + base + (indexed ? d->min_index : d->first) * stride;
-    if (indexed) n = d->nverts;
-    float mnx = 1e9f, mny = 1e9f;
-    for (uint32_t i = 0; va && i < n && i < 16; i++) {
-      float v[3], x, y;
-      memcpy(v, MEM + va + i * stride, 12);
-      if (pos == 4) { x = v[0]; y = v[1]; }
+  if (k.vs) {
+    Elem el[16];
+    int ne = vs_layout(&d3d_vshaders[k.vs >> 1], el);
+    int bound = -1;
+    for (int i = 0; i < ne; i++) {
+      int s = el[i].stream;
+      uint32_t stride, o = el[i].offset;
+      if (user) { if (s) continue; stride = d->stride; }
       else {
-        float wv[16], m[16];
-        matmul(wv, d3d_dev.xf[256], d3d_dev.xf[2]); matmul(m, wv, d3d_dev.xf[3]);
-        float cx = v[0] * m[0] + v[1] * m[4] + v[2] * m[8] + m[12], cy = v[0] * m[1] + v[1] * m[5] + v[2] * m[9] + m[13], cw = v[0] * m[3] + v[1] * m[7] + v[2] * m[11] + m[15];
-        if (cw == 0) continue;
-        x = (float)vp[0] + (cx / cw * 0.5f + 0.5f) * (float)vp[2]; y = (float)vp[1] + (0.5f - cy / cw * 0.5f) * (float)vp[3];
+        if (d3d_st.vb[s] < 0) continue;
+        stride = d3d_st.stride[s];
+        if (bound != s) { buffer_for(d3d_st.vb[s], GL_ARRAY_BUFFER); bound = s; }
+        if (indexed) o += d3d_st.base_index * stride;
       }
-      if (x < mnx) mnx = x;
-      if (y < mny) mny = y;
+      switch (el[i].type) {
+        case 0: case 1: case 2: case 3: ATTR(el[i].reg, el[i].type + 1, GL_FLOAT, GL_FALSE, stride, o); break;
+        case 4: ATTR(el[i].reg, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, o); break;
+        case 5: ATTR(el[i].reg, 4, GL_UNSIGNED_BYTE, GL_FALSE, stride, o); break;
+        case 6: ATTR(el[i].reg, 2, GL_SHORT, GL_FALSE, stride, o); break;
+        default: ATTR(el[i].reg, 4, GL_SHORT, GL_FALSE, stride, o); break;
+      }
     }
-    if (mnx < 1e8f) { last_x = mnx; last_y = mny; }
-  }
-  uint32_t o = base;
-  glEnableVertexAttribArray(0);
-  glVertexAttribPointer(0, pos == 4 ? 4 : 3, GL_FLOAT, GL_FALSE, (GLsizei)stride, (void *)(uintptr_t)o);
-  o += pos == 4 ? 16 : 12;
-  if (fvf & 0x10) o += 12; // normal
-  if (fvf & 0x20) o += 4;  // point size
-  for (int a = 2; a <= 3; a++) {
-    if (fvf & (a == 2 ? 0x40 : 0x80)) {
-      glEnableVertexAttribArray((GLuint)a);
-      glVertexAttribPointer((GLuint)a, 4, GL_UNSIGNED_BYTE, GL_TRUE, (GLsizei)stride, (void *)(uintptr_t)o);
-      o += 4;
-    } else glDisableVertexAttribArray((GLuint)a);
-  }
-  for (uint32_t t = 0; t < 8; t++) {
-    if (t < k.ntex) {
+  } else {
+    uint32_t stride, base = 0; // base: byte offset of vertex 0 in the bound buffer
+    if (user) stride = d->stride;
+    else {
+      if (d3d_st.vb[0] < 0) return;
+      stride = d3d_st.stride[0];
+      buffer_for(d3d_st.vb[0], GL_ARRAY_BUFFER);
+      if (indexed) base = d3d_st.base_index * stride;
+    }
+    { // where this lands on screen (top-left corner), so a scripted click can follow the game's pointer
+      uint32_t va = 0, n = nv;
+      if (user) va = d->data + (indexed ? d->min_index * stride : 0);
+      else if (d3d_res[d3d_st.vb[0]].mem) va = d3d_res[d3d_st.vb[0]].mem + base + (indexed ? d->min_index : d->first) * stride;
+      if (indexed) n = d->nverts;
+      float mnx = 1e9f, mny = 1e9f;
+      for (uint32_t i = 0; va && i < n && i < 16 && d3d_st.rt == d3d_st.backbuffer; i++) {
+        float v[3], x, y;
+        memcpy(v, MEM + va + i * stride, 12);
+        if (pos == 4) { x = v[0]; y = v[1]; }
+        else {
+          float wv[16], m[16];
+          matmul(wv, d3d_dev.xf[256], d3d_dev.xf[2]); matmul(m, wv, d3d_dev.xf[3]);
+          float cx = v[0] * m[0] + v[1] * m[4] + v[2] * m[8] + m[12], cy = v[0] * m[1] + v[1] * m[5] + v[2] * m[9] + m[13], cw = v[0] * m[3] + v[1] * m[7] + v[2] * m[11] + m[15];
+          if (cw == 0) continue;
+          x = (float)vp[0] + (cx / cw * 0.5f + 0.5f) * (float)vp[2]; y = (float)vp[1] + (0.5f - cy / cw * 0.5f) * (float)vp[3];
+        }
+        if (x < mnx) mnx = x;
+        if (y < mny) mny = y;
+      }
+      if (mnx < 1e8f) { last_x = mnx; last_y = mny; }
+    }
+    uint32_t o = base;
+    ATTR(0, pos == 4 ? 4 : 3, GL_FLOAT, GL_FALSE, stride, o);
+    o += pos == 4 ? 16 : pos == 2 ? 12 : 12 + 4 * ((pos - 4) / 2); // blend weights follow the position
+    if (fvf & 0x10) { ATTR(1, 3, GL_FLOAT, GL_FALSE, stride, o); o += 12; }
+    if (fvf & 0x20) o += 4;  // point size
+    if (fvf & 0x40) { ATTR(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, o); o += 4; }
+    if (fvf & 0x80) { ATTR(3, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, o); o += 4; }
+    for (uint32_t t = 0; t < ((fvf >> 8) & 15) && t < 8; t++) {
       static const int sizes[4] = {2, 3, 4, 1};
       int n = sizes[(fvf >> (16 + 2 * t)) & 3];
-      glEnableVertexAttribArray(4 + t);
-      glVertexAttribPointer(4 + t, n, GL_FLOAT, GL_FALSE, (GLsizei)stride, (void *)(uintptr_t)o);
+      ATTR(4 + t, n, GL_FLOAT, GL_FALSE, stride, o);
       o += 4 * (uint32_t)n;
-    } else glDisableVertexAttribArray(4 + t);
+    }
   }
-  if (!indexed) { glDrawArrays(mode, d->kind == DRAW_UP ? 0 : (GLint)d->first, (GLsizei)nv); return; }
+#undef ATTR
+  for (uint32_t i = 0; i < 16; i++) if ((enabled & ~want) & (1u << i)) glDisableVertexAttribArray(i);
+  enabled = want;
+  if (!indexed) { glDrawArrays(mode, user ? 0 : (GLint)d->first, (GLsizei)nv); return; }
   if (d->kind == DRAW_INDEXED_UP) {
     uint32_t isz = d->index_format == 102 ? 4 : 2;
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, stream_ibo);
