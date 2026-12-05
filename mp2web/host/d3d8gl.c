@@ -277,6 +277,10 @@ void gfx_present(void) {
   SDL_GetWindowSizeInPixels(window, &ww, &wh);
   glDisable(GL_SCISSOR_TEST);
   glBlitFramebuffer(0, 0, tw, th, 0, wh, ww, 0, GL_COLOR_BUFFER_BIT, GL_LINEAR); // flipped: row 0 goes to the top
+  glColorMask(0, 0, 0, 1); // a web page shows through wherever the canvas has alpha below one; the game's alpha is not coverage
+  glClearColor(0, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  glColorMask(1, 1, 1, 1);
   SDL_GL_SwapWindow(window);
   pump_events();
 }
@@ -391,10 +395,11 @@ typedef struct Key {
   uint8_t spec_add, alpha_func, stages;
   uint8_t op[8][2], arg[8][6];    // colour op, alpha op; colour args 1 2 0, alpha args 1 2 0
   uint8_t has_tex[8], tci[8], result_temp[8], cube[8];
+  uint8_t clip;                   // user clip plane 0 is on
 } Key;
 typedef struct Program {
   Key key; GLuint id;
-  GLint u_vp, u_wvp, u_wv, u_tfactor, u_alpharef, u_fogc, u_fogp, u_c, u_pc, u_texmat, u_bem;
+  GLint u_vp, u_wvp, u_wv, u_tfactor, u_alpharef, u_fogc, u_fogp, u_c, u_pc, u_texmat, u_bem, u_clip;
   GLint u_mat, u_mpow, u_amb, u_ldif, u_lspc, u_lamb, u_lpos, u_ldir, u_latt, u_lspot;
 } Program;
 static Program programs[1024];
@@ -713,7 +718,7 @@ static void fog_out(const Key *k, const char *from_vertex) {
 static void vertex_source(const Key *k) {
   int nst = k->ps ? 6 : k->stages;
   src_n = 0;
-  emit(GLSL_VERSION "uniform vec4 u_vp;\nuniform vec4 u_fogp;\nout vec4 v_dif;\nout vec4 v_spc;\nout float v_fog;\n");
+  emit(GLSL_VERSION "uniform vec4 u_vp;\nuniform vec4 u_fogp;\nuniform vec4 u_clip;\nout vec4 v_dif;\nout vec4 v_spc;\nout float v_fog;\nout float v_clip;\n");
   for (int i = 0; i < 8; i++) emit("out vec4 v_tc%d;\n", i);
   if (k->vs) { // one of the game's vertex shaders
     const Shader *sh = &d3d_vshaders[k->vs >> 1];
@@ -730,6 +735,7 @@ static void vertex_source(const Key *k) {
     for (int i = 0; i < 12; i++) emit("  vec4 r%d = vec4(0.0);\n", i);
     for (int i = 0; i < 16; i++) emit("  vec4 i%d = in%d%s;\n", i, i, colour[i] ? ".bgra" : "");
     vs_body(sh);
+    emit("  v_clip = %s;\n", k->clip ? "dot(u_clip, oPos)" : "1.0");
     emit("  vec4 p = oPos;\n  float depth = p.w;\n%s  v_dif = clamp(oD0, 0.0, 1.0);\n  v_spc = clamp(oD1, 0.0, 1.0);\n", position_out);
     for (int i = 0; i < 8; i++) emit("  v_tc%d = oT%d;\n", i, i);
     fog_out(k, "oFog.x");
@@ -750,6 +756,7 @@ static void vertex_source(const Key *k) {
   else
     emit("  vec4 p = u_wvp * vec4(a_pos.xyz, 1.0);\n  float depth = p.w;\n%s"
          "  vec3 P = (u_wv * vec4(a_pos.xyz, 1.0)).xyz;\n  vec3 N = %s;\n", position_out, has_n ? "normalize(mat3(u_wv) * a_nrm)" : "vec3(0.0)");
+  emit("  v_clip = %s;\n", k->clip && !rhw ? "dot(u_clip, vec4(P, 1.0))" : "1.0"); // the plane is given in view space (see gfx_draw)
   emit("  vec4 dif = %s;\n  vec4 spc = %s;\n", has_d ? "a_dif.bgra" : "vec4(1.0)", has_s ? "a_spc.bgra" : "vec4(0.0)");
   if (k->lighting && !rhw) {
     static const char *const names[4] = {"md", "ms", "ma", "me"};
@@ -793,10 +800,11 @@ static void vertex_source(const Key *k) {
 static void fragment_source(const Key *k) {
   int nst = k->ps ? 6 : k->stages;
   src_n = 0;
-  emit(GLSL_VERSION "in vec4 v_dif;\nin vec4 v_spc;\nin float v_fog;\nuniform vec4 u_tfactor;\nuniform float u_alpharef;\nuniform vec4 u_fogc;\nuniform vec4 pc[8];\nuniform vec4 u_bem[8];\nout vec4 o_colour;\n");
+  emit(GLSL_VERSION "in vec4 v_dif;\nin vec4 v_spc;\nin float v_fog;\nin float v_clip;\nuniform vec4 u_tfactor;\nuniform float u_alpharef;\nuniform vec4 u_fogc;\nuniform vec4 pc[8];\nuniform vec4 u_bem[8];\nout vec4 o_colour;\n");
   for (int i = 0; i < 8; i++) emit("in vec4 v_tc%d;\n", i);
   for (int i = 0; i < nst; i++) if (k->has_tex[i]) emit("uniform %s u_tex%d;\n", k->cube[i] ? "samplerCube" : "sampler2D", i);
   emit("void main() {\n  vec4 cur = v_dif;\n  vec4 tmp = vec4(0.0);\n");
+  if (k->clip) emit("  if (v_clip < 0.0) discard;\n"); // WebGL 2 has no clip distances, so cut per pixel
   if (k->ps) {
     emit("  vec4 v0 = v_dif, v1 = v_spc;\n  float pad0 = 0.0, pad1 = 0.0;\n");
     for (int i = 0; i < 6; i++) emit("  vec4 r%d = vec4(0.0), t%d = v_tc%d;\n", i, i, i);
@@ -851,7 +859,7 @@ static Program *program_for(const Key *k) {
   glUseProgram(p->id);
   for (int i = 0; i < 8; i++) { char n[16]; snprintf(n, sizeof n, "u_tex%d", i); GLint l = glGetUniformLocation(p->id, n); if (l >= 0) glUniform1i(l, i); }
 #define U(name) p->name = glGetUniformLocation(p->id, #name)
-  U(u_vp); U(u_wvp); U(u_wv); U(u_tfactor); U(u_alpharef); U(u_fogc); U(u_fogp); U(u_texmat); U(u_bem); U(u_mat); U(u_mpow); U(u_amb);
+  U(u_vp); U(u_wvp); U(u_wv); U(u_tfactor); U(u_alpharef); U(u_fogc); U(u_fogp); U(u_texmat); U(u_bem); U(u_clip); U(u_mat); U(u_mpow); U(u_amb);
   U(u_ldif); U(u_lspc); U(u_lamb); U(u_lpos); U(u_ldir); U(u_latt); U(u_lspot);
 #undef U
   p->u_c = glGetUniformLocation(p->id, "c");
@@ -961,7 +969,7 @@ static void apply_state(void) {
     glStencilOp(stencil_op(r[53]), stencil_op(r[54]), stencil_op(r[55]));
     glStencilMask(r[59]);
   } else glDisable(GL_STENCIL_TEST);
-  if (r[152]) once("clip planes", r[152]);
+  if (r[152] & ~1u) once("clip planes beyond the first", r[152]);
 }
 
 void gfx_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t colour, float z, uint32_t stencil) {
@@ -994,6 +1002,47 @@ void gfx_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t colour, 
 static void matmul(float *o, const float *a, const float *b) { // o = a * b, row-major as Direct3D stores them
   for (int i = 0; i < 4; i++)
     for (int j = 0; j < 4; j++) o[4 * i + j] = a[4 * i] * b[j] + a[4 * i + 1] * b[4 + j] + a[4 * i + 2] * b[8 + j] + a[4 * i + 3] * b[12 + j];
+}
+// MP2_GLERR=1: ask the graphics library after every draw whether it refused it (slow; a browser refuses more than a desktop does).
+static void glerr(const DrawCall *d, const Key *k) {
+  static int on = -1, said;
+  if (on < 0) on = getenv("MP2_GLERR") != 0;
+  if (!on) return;
+  GLenum e = glGetError();
+  if (e && said < 40 && ++said)
+    fprintf(stderr, "gfx: draw refused (%x) frame %u: kind %d vs %x fvf %x ps %x prims %u first %u nverts %u stride %u base %u stages %d tex %d%d%d%d cube %d%d%d%d\n", e, d3d8_frame, d->kind, k->vs, k->fvf, k->ps,
+            d->prims, d->first, d->nverts, d->stride, d3d_st.base_index, k->stages, k->has_tex[0], k->has_tex[1], k->has_tex[2], k->has_tex[3], k->cube[0], k->cube[1], k->cube[2], k->cube[3]);
+}
+static void probe(const DrawCall *d, const Key *k) { // MP2_PROBE=x,y,secs: for one frame after `secs`, each draw that changes that pixel
+  static int on = -1, px, py, secs; static uint32_t frame; static uint8_t last[4]; static int nth;
+  if (on < 0) { const char *e = getenv("MP2_PROBE"); on = e && sscanf(e, "%d,%d,%d", &px, &py, &secs) == 3; }
+  if (!on) return;
+  if (!frame) { if ((int)(SDL_GetTicks() / 1000) < secs) return; frame = d3d8_frame + 1; }
+  if (d3d8_frame < frame) return;
+  if (d3d8_frame > frame) { on = 0; return; }
+  nth++;
+  uint8_t c[4] = {0};
+  glReadPixels(px, py, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, c);
+  const uint32_t *r = d3d_dev.rs;
+  if (memcmp(c, last, 4) || nth == 1)
+    fprintf(stderr, "probe: #%d rt %d -> %02x%02x%02x%02x kind %d vs %x fvf %x ps %x prims %u nverts %u stages %d tex %d %d %d %d z %u zw %u zf %u blend %u %u/%u sten %u clip %x cull %u ab %u\n", nth, d3d_st.rt, c[0], c[1], c[2], c[3],
+            d->kind, k->vs, k->fvf, k->ps, d->prims, d->nverts, k->stages, d3d_st.tex[0], d3d_st.tex[1], d3d_st.tex[2], d3d_st.tex[3], r[7], r[14], r[23], r[27], r[19], r[20], r[52], r[152], r[22], r[15]);
+  memcpy(last, c, 4);
+}
+static int invert(float *o, const float *m) { // 4x4 inverse by Gauss-Jordan; 0 if the matrix has none
+  float a[4][8];
+  for (int i = 0; i < 4; i++) for (int j = 0; j < 8; j++) a[i][j] = j < 4 ? m[4 * i + j] : (j - 4 == i);
+  for (int c = 0; c < 4; c++) {
+    int best = c;
+    for (int r = c + 1; r < 4; r++) if (fabsf(a[r][c]) > fabsf(a[best][c])) best = r;
+    if (fabsf(a[best][c]) < 1e-12f) return 0;
+    for (int j = 0; j < 8; j++) { float t = a[c][j]; a[c][j] = a[best][j]; a[best][j] = t; }
+    float d = 1 / a[c][c];
+    for (int j = 0; j < 8; j++) a[c][j] *= d;
+    for (int r = 0; r < 4; r++) if (r != c) { float f = a[r][c]; for (int j = 0; j < 8; j++) a[r][j] -= f * a[c][j]; }
+  }
+  for (int i = 0; i < 4; i++) for (int j = 0; j < 4; j++) o[4 * i + j] = a[i][j + 4];
+  return 1;
 }
 static GLuint buffer_for(int i, GLenum target) {
   Res *b = &d3d_res[i];
@@ -1095,6 +1144,7 @@ void gfx_draw(const DrawCall *d) {
     } else if (t[24] & 256) k.tcxf[s] = 8;
   }
   k.spec_add = !k.ps && r[29] != 0;
+  k.clip = (r[152] & 1) && (k.vs || pos != 4);
   Program *p = program_for(&k);
   apply_state();
   glUseProgram(p->id);
@@ -1102,6 +1152,16 @@ void gfx_draw(const DrawCall *d) {
   viewport(vp);
   if (!k.vs && pos == 4) glUniform4f(p->u_vp, (float)vp[0], (float)vp[1], 2.0f / (float)vp[2], 2.0f / (float)vp[3]);
   else glUniform4f(p->u_vp, 0, 0, 2.0f / (float)vp[2], 2.0f / (float)vp[3]);
+  if (k.clip) { // with a vertex shader the plane is already in clip space; otherwise it is in world space and goes to view space
+    const float *w = d3d_dev.clip[0];
+    float pl[4] = {w[0], w[1], w[2], w[3]}, vpm[16], inv[16];
+    if (!k.vs) {
+      memcpy(vpm, d3d_dev.xf[2], sizeof vpm); // view space: a plane through clip space loses its precision to the projection
+      if (invert(inv, vpm)) for (int i = 0; i < 4; i++) pl[i] = inv[4 * i] * w[0] + inv[4 * i + 1] * w[1] + inv[4 * i + 2] * w[2] + inv[4 * i + 3] * w[3];
+    }
+    glUniform4f(p->u_clip, pl[0], pl[1], pl[2], pl[3]);
+    { static int n; if (getenv("MP2_GLERR") && n < 12) { n++; fprintf(stderr, "gfx: clip vs %d world %g %g %g %g -> %g %g %g %g loc %d rs152 %x\n", (int)k.vs, w[0], w[1], w[2], w[3], pl[0], pl[1], pl[2], pl[3], (int)p->u_clip, r[152]); } }
+  }
   if (k.vs) glUniform4fv(p->u_c, 96, d3d_st.vconst[0]);
   else if (pos != 4) {
     float wv[16], wvp[16];
@@ -1225,7 +1285,7 @@ void gfx_draw(const DrawCall *d) {
 #undef ATTR
   for (uint32_t i = 0; i < 16; i++) if ((enabled & ~want) & (1u << i)) glDisableVertexAttribArray(i);
   enabled = want;
-  if (!indexed) { glDrawArrays(mode, user ? 0 : (GLint)d->first, (GLsizei)nv); return; }
+  if (!indexed) { glDrawArrays(mode, user ? 0 : (GLint)d->first, (GLsizei)nv); glerr(d, &k); probe(d, &k); return; }
   if (d->kind == DRAW_INDEXED_UP) {
     uint32_t isz = d->index_format == 102 ? 4 : 2;
     glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, stream_ibo);
@@ -1237,4 +1297,6 @@ void gfx_draw(const DrawCall *d) {
     buffer_for(d3d_st.ib, GL_ELEMENT_ARRAY_BUFFER);
     glDrawElements(mode, (GLsizei)nv, isz == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, (void *)(uintptr_t)(d->first * isz));
   }
+  glerr(d, &k);
+  probe(d, &k);
 }

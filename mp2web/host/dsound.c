@@ -6,7 +6,9 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #include <stdlib.h>
+#include <time.h>
 
 #define DS_OK 0u
 #define E_NOINTERFACE 0x80004002u
@@ -57,8 +59,8 @@ static void gains(const Voice *v, float *gl, float *gr) {
   }
   *gl = g * l; *gr = g * r;
 }
-static void mix(float *out, int frames) {
-  memset(out, 0, sizeof(float) * 2 * (size_t)frames);
+static void mix(float *out, int frames) { // out 0: only move the play positions on
+  if (out) memset(out, 0, sizeof(float) * 2 * (size_t)frames);
   pthread_mutex_lock(&lock);
   for (int k = 0; k < MAXV; k++) {
     Voice *v = &voices[k];
@@ -73,6 +75,7 @@ static void mix(float *out, int frames) {
         if (!v->looping) { v->playing = 0; v->pos = 0; break; }
         v->pos = fmod(v->pos, n);
       }
+      if (!out) { v->pos += step; continue; }
       uint32_t a = (uint32_t)v->pos, b = a + 1 < n ? a + 1 : (v->looping ? 0 : a);
       float t = (float)(v->pos - a);
       float sl = sample(v, a, 0) * (1 - t) + sample(v, b, 0) * t;
@@ -83,8 +86,21 @@ static void mix(float *out, int frames) {
   }
   pthread_mutex_unlock(&lock);
 }
+static double now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec * 1e-9; }
+static _Atomic double last_feed;   // when the host last asked for sound
+// A browser plays no sound before the first click, and a machine may have no sound device at all. The game times
+// cutscenes by its sounds, so when nobody is listening the sounds still have to run, silently, by the clock.
+static void run_silent(void) {
+  static double last;
+  double t = now_s();
+  if (t - last_feed < 0.3) { last = t; return; }
+  if (last == 0 || t - last > 1) last = t - 0.02;
+  int frames = (int)((t - last) * OUT_RATE);
+  if (frames > 0) { mix(0, frames); last += (double)frames / OUT_RATE; }
+}
 static void SDLCALL feed(void *ud, SDL_AudioStream *s, int additional, int total) {
   (void)ud; (void)total;
+  last_feed = now_s();
   static float buf[2 * 2048];
   int frames = additional / (int)(2 * sizeof(float));
   while (frames > 0) {
@@ -143,7 +159,8 @@ static void b_QueryInterface(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "b_Query
   RET(3, DS_OK);
 }
 static void b_GetCaps(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "b_GetCaps", ARG(0), ARG(1), ARG(2), r32(c->esp)); Voice *v = V(c); uint32_t o = ARG(1); w32(o + 4, 0x000100E8 | (v->has3d ? 0x10 : 0)); w32(o + 8, v->bytes); w32(o + 12, 0); w32(o + 16, 0); RET(2, DS_OK); }
-static void b_GetCurrentPosition(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "b_GetCurrentPosition", ARG(0), ARG(1), ARG(2), r32(c->esp));
+static void b_GetCurrentPosition(Cpu *c) {
+  run_silent(); LOG("snd %s %x %x %x from %x\n", "b_GetCurrentPosition", ARG(0), ARG(1), ARG(2), r32(c->esp));
   Voice *v = V(c);
   uint32_t play = v->block ? (uint32_t)v->pos * v->block : 0;
   if (v->bytes) play %= v->bytes;
@@ -165,7 +182,8 @@ static void b_GetFormat(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "b_GetFormat"
 static void b_GetVolume(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "b_GetVolume", ARG(0), ARG(1), ARG(2), r32(c->esp)); w32(ARG(1), (uint32_t)V(c)->vol); RET(2, DS_OK); }
 static void b_GetPan(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "b_GetPan", ARG(0), ARG(1), ARG(2), r32(c->esp)); w32(ARG(1), (uint32_t)V(c)->pan); RET(2, DS_OK); }
 static void b_GetFrequency(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "b_GetFrequency", ARG(0), ARG(1), ARG(2), r32(c->esp)); w32(ARG(1), V(c)->freq); RET(2, DS_OK); }
-static void b_GetStatus(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "b_GetStatus", ARG(0), ARG(1), ARG(2), r32(c->esp)); Voice *v = V(c); w32(ARG(1), v->playing ? 1u | (v->looping ? 4u : 0) : 0); RET(2, DS_OK); }
+static void b_GetStatus(Cpu *c) {
+  run_silent(); LOG("snd %s %x %x %x from %x\n", "b_GetStatus", ARG(0), ARG(1), ARG(2), r32(c->esp)); Voice *v = V(c); w32(ARG(1), v->playing ? 1u | (v->looping ? 4u : 0) : 0); RET(2, DS_OK); }
 static void b_Initialize(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "b_Initialize", ARG(0), ARG(1), ARG(2), r32(c->esp)); RET(3, DS_OK); }
 static void b_Lock(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "b_Lock", ARG(0), ARG(1), ARG(2), r32(c->esp)); // (this, offset, bytes, ptr1, bytes1, ptr2, bytes2, flags)
   Voice *v = V(c);
@@ -257,7 +275,8 @@ static void l_SetOrientation(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "l_SetOr
 static void l_SetPosition(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "l_SetPosition", ARG(0), ARG(1), ARG(2), r32(c->esp)); for (int i = 0; i < 3; i++) lpos[i] = af(c, 1 + i); RET(5, DS_OK); }
 static void l_SetRolloffFactor(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "l_SetRolloffFactor", ARG(0), ARG(1), ARG(2), r32(c->esp)); rolloff = af(c, 1); RET(3, DS_OK); }
 static void l_SetVelocity(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "l_SetVelocity", ARG(0), ARG(1), ARG(2), r32(c->esp)); RET(5, DS_OK); }
-static void l_Commit(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "l_Commit", ARG(0), ARG(1), ARG(2), r32(c->esp)); RET(1, DS_OK); }
+static void l_Commit(Cpu *c) {
+  run_silent(); LOG("snd %s %x %x %x from %x\n", "l_Commit", ARG(0), ARG(1), ARG(2), r32(c->esp)); RET(1, DS_OK); }
 
 // ---- the device ----------------------------------------------------------------------------------------------
 static Voice *new_voice(void) {
@@ -354,7 +373,14 @@ static void d_CoCreateInstance(Cpu *c) { LOG("snd %s %x %x %x from %x\n", "d_CoC
   w32(ARG(4), 0);
   RET(5, 0x80040154); // class not registered
 }
+static void d_DirectSoundCreate(Cpu *c) { // (guid, out, outer): the video library finds this by name at run time
+  LOG("snd %s %x %x from %x\n", "DirectSoundCreate", ARG(0), ARG(1), r32(c->esp));
+  w32(ARG(1), dsound());
+  RET(3, DS_OK);
+}
 void dsound_init(void) {
+  rt_host_add("dsound.dll!DirectSoundCreate", d_DirectSoundCreate);
+  rt_host_add("dsound.dll!DirectSoundCreate8", d_DirectSoundCreate);
   rt_host_register("dsound.dll!#2", d_Enumerate);
   rt_host_register("ole32.dll!CoCreateInstance", d_CoCreateInstance);
 }
