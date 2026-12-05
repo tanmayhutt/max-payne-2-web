@@ -4,6 +4,12 @@
 // Conventions. Everything is drawn into an off-screen target whose row 0 is the top of the picture, as in Direct3D.
 // So nothing in a texture or render target is ever upside down, and only the final copy to the window flips.
 // Seen from OpenGL the picture is mirrored, which is why front faces and cull modes are swapped below.
+#ifdef __EMSCRIPTEN__ // in the browser these run on the page's main thread; host/web.c hands the game's calls over
+#define gfx_draw gfxm_draw
+#define gfx_clear gfxm_clear
+#define gfx_present gfxm_present
+#define gfx_resource_freed gfxm_resource_freed
+#endif
 #include "win32.h"
 #include "d3d8.h"
 #include <SDL3/SDL.h>
@@ -49,10 +55,16 @@ static int init(void) {
   done = 1;
   if (getenv("MP2_HEADLESS")) { off = 1; return 0; }
   if (!SDL_Init(SDL_INIT_VIDEO)) { fprintf(stderr, "gfx: SDL_Init failed: %s\n", SDL_GetError()); off = 1; return 0; }
+#ifdef __EMSCRIPTEN__
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES); // WebGL 2
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
+  SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
+#else
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 4);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 1);
   SDL_GL_SetAttribute(SDL_GL_CONTEXT_FLAGS, SDL_GL_CONTEXT_FORWARD_COMPATIBLE_FLAG);
+#endif
   tw = (int)d3d_dev.pp[0]; th = (int)d3d_dev.pp[1];
   window = SDL_CreateWindow("Max Payne 2", tw, th, SDL_WINDOW_OPENGL);
   if (!window || !SDL_GL_CreateContext(window)) { fprintf(stderr, "gfx: no window or OpenGL context: %s\n", SDL_GetError()); off = 1; return 0; }

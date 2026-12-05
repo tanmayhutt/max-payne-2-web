@@ -1,0 +1,132 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Max Payne 2 Web</title>
+<style>
+  body { margin: 0; background: #0c0c0d; color: #d6d6d6; font: 14px/1.5 system-ui, sans-serif; }
+  main { max-width: 1024px; margin: 0 auto; padding: 16px; }
+  canvas { display: none; width: 1024px; height: 768px; max-width: 100%; background: #000; outline: none; }
+  button { font: inherit; padding: 8px 14px; margin: 8px 8px 8px 0; background: #1f1f22; color: #eee; border: 1px solid #3a3a3f; border-radius: 4px; cursor: pointer; }
+  button:hover { background: #2a2a2e; }
+  button[hidden] { display: none; }
+  #log { white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; color: #9a9a9a; max-height: 220px; overflow: auto; margin-top: 12px; }
+</style>
+</head>
+<body>
+<main>
+  <p id="status">Checking browser storage.</p>
+  <button id="pick" hidden>Choose your Max Payne 2 folder</button>
+  <button id="local" hidden>Copy from the local server</button>
+  <button id="start" hidden>Start</button>
+  <button id="wipe" hidden>Remove game files from this browser</button>
+  <canvas id="canvas" width="1024" height="768" tabindex="0"></canvas>
+  <div id="log"></div>
+</main>
+<script>
+// Game files are copied once into this browser's private storage (OPFS): game/ holds the untouched game folder,
+// save/ holds everything the game writes. Names are stored in lower case because Windows ignores case.
+const $ = id => document.getElementById(id);
+const status = t => { $('status').textContent = t; };
+const log = t => { const l = $('log'); l.textContent += t + '\n'; l.scrollTop = l.scrollHeight; console.log(t); };
+const params = new URLSearchParams(location.search);
+
+async function dirFor(root, parts) {
+  let d = root;
+  for (const p of parts) d = await d.getDirectoryHandle(p.toLowerCase(), { create: true });
+  return d;
+}
+async function haveGame(root) {
+  try { const g = await root.getDirectoryHandle('game'); await g.getFileHandle('maxpayne2.exe'); await g.getFileHandle('.complete'); return true; }
+  catch { return false; }
+}
+async function put(game, path, data) { // data: a Blob or a ReadableStream
+  const parts = path.split('/').filter(Boolean);
+  const name = parts.pop().toLowerCase();
+  const fh = await (await dirFor(game, parts)).getFileHandle(name, { create: true });
+  const w = await fh.createWritable();
+  if (data instanceof Blob) { await w.write(data); await w.close(); } else await data.pipeTo(w);
+}
+async function finish(root, game) {
+  await put(game, '.complete', new Blob(['1']));
+  await root.getDirectoryHandle('save', { create: true });
+  ready();
+}
+async function walk(dir, prefix, out) {
+  for await (const [name, h] of dir.entries()) {
+    if (h.kind === 'directory') await walk(h, prefix + name + '/', out);
+    else out.push([prefix + name, h]);
+  }
+}
+async function copyPicked() {
+  const src = await showDirectoryPicker();
+  const root = await navigator.storage.getDirectory();
+  const game = await root.getDirectoryHandle('game', { create: true });
+  const files = [];
+  await walk(src, '', files);
+  if (!files.some(f => f[0].toLowerCase() === 'maxpayne2.exe')) { status('That folder has no MaxPayne2.exe.'); return; }
+  hide();
+  for (let i = 0; i < files.length; i++) {
+    status(`Copying ${i + 1} of ${files.length}: ${files[i][0]}`);
+    await put(game, files[i][0], await files[i][1].getFile());
+  }
+  await finish(root, game);
+}
+async function copyLocal() {
+  const root = await navigator.storage.getDirectory();
+  const game = await root.getDirectoryHandle('game', { create: true });
+  const files = await (await fetch('gamedata/files.json')).json();
+  hide();
+  for (let i = 0; i < files.length; i++) {
+    status(`Copying ${i + 1} of ${files.length}: ${files[i]}`);
+    const r = await fetch('gamedata/' + files[i].split('/').map(encodeURIComponent).join('/'));
+    if (!r.ok) throw new Error('cannot fetch ' + files[i]);
+    await put(game, files[i], r.body);
+  }
+  await finish(root, game);
+}
+function hide() { for (const id of ['pick', 'local', 'start', 'wipe']) $(id).hidden = true; }
+function ready() {
+  hide();
+  status('Game files are in this browser. Saves are kept in its storage too.');
+  $('start').hidden = false; $('wipe').hidden = false;
+  if (params.has('autostart')) start();
+}
+function start() {
+  hide();
+  status('Starting. The intro video plays first.');
+  const canvas = $('canvas');
+  canvas.style.display = 'block';
+  canvas.addEventListener('click', () => { canvas.focus(); if (!params.has('nolock')) canvas.requestPointerLock(); });
+  window.Module = {
+    canvas,
+    print: log, printErr: log,
+    preRun: [() => { for (const [k, v] of params) if (k.startsWith('MP2_')) Module.ENV[k] = v; }],
+    onAbort: what => status('Stopped: ' + what),
+    onExit: code => status('The game ended (code ' + code + ').'),
+  };
+  const s = document.createElement('script');
+  s.src = 'mp2.js';
+  document.body.appendChild(s);
+}
+async function boot() {
+  if (!crossOriginIsolated) { status('This page must be served with cross-origin isolation headers. Use tools/serve.py.'); return; }
+  const root = await navigator.storage.getDirectory();
+  if (await haveGame(root)) { ready(); return; }
+  status('The game files are not in this browser yet. They stay on this computer.');
+  if (window.showDirectoryPicker) $('pick').hidden = false;
+  try { if ((await fetch('gamedata/files.json')).ok) $('local').hidden = false; } catch {}
+  if (params.has('autocopy')) copyLocal().catch(e => status('Copy failed: ' + e.message));
+}
+$('pick').onclick = () => copyPicked().catch(e => status('Copy failed: ' + e.message));
+$('local').onclick = () => copyLocal().catch(e => status('Copy failed: ' + e.message));
+$('start').onclick = start;
+$('wipe').onclick = async () => {
+  if (!confirm('Remove the game files from this browser? Saves are kept.')) return;
+  await (await navigator.storage.getDirectory()).removeEntry('game', { recursive: true });
+  location.reload();
+};
+boot();
+</script>
+</body>
+</html>

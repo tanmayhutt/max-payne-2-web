@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#ifdef __EMSCRIPTEN__
+#define main game_main // in the browser host/web.c owns main and runs this on the game's own thread
+#endif
 #define STACK_TOP 0x2FF00000u
 #define STACK_SIZE 0x00200000u
 #define TEB 0x7FFD0000u

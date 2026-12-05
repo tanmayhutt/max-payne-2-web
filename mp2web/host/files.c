@@ -21,7 +21,11 @@
 #define HFIND0 0x00010000u
 #define HMAP0 0x00020000u
 
+#ifdef __EMSCRIPTEN__
+static const char *root_game = "/opfs/game", *root_user = "/opfs/save"; // browser storage (OPFS), as maxpayne.cc names them
+#else
 static const char *root_game = "gamedata", *root_user = "userdata";
+#endif
 
 // ---- paths ------------------------------------------------------------------------------------------
 // Guest path -> absolute Windows path with backslashes, "." and ".." resolved.
@@ -63,6 +67,10 @@ static void host_paths(const char *guest, char *user, char *game, size_t cap) {
   } else {
     snprintf(user, cap, "%s/%c%s", root_user, full[0], full + 2);
   }
+#ifdef __EMSCRIPTEN__ // browser storage tells upper from lower case, Windows does not: everything is stored in lower case
+  for (char *q = user + strlen(root_user); *q; q++) *q = (char)tolower((unsigned char)*q);
+  for (char *q = game[0] ? game + strlen(root_game) : game; *q; q++) *q = (char)tolower((unsigned char)*q);
+#endif
 }
 // The existing file or folder a guest path names, or 0.
 static const char *host_existing(const char *guest, char *buf, size_t cap, struct stat *st) {

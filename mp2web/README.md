@@ -67,6 +67,23 @@ Rebuild what changed and run the native build of the game (first build takes abo
 
 Commands: `./build.sh` compiles, `./run.sh` compiles and runs (the game runs until stopped).
 
+## Browser build
+
+Needs Emscripten (`brew install emscripten`).
+
+    python3 tools/build_web.py     # compile to out/web/ (about two minutes the first time)
+    python3 tools/serve.py         # then open http://127.0.0.1:8642/
+
+The page copies the game folder once into the browser's private storage (OPFS `game/`), either from a folder you
+pick or from the local server. Saves and settings go to OPFS `save/`. The server listens on this computer only.
+`?autostart=1` starts at once, `?nolock=1` leaves the mouse free, and any `MP2_*` debugging variable can be given
+as a URL parameter. Checked in a Chromium browser: intro video, menu, New Game, comic panels and the first level
+run, and the keyboard moves Max. Sound is still missing.
+
+How it fits a browser: guest addresses are the page's own memory addresses (the host's data sits above
+0xC0000000). The game runs on its own thread. Drawing and input run on the page's main thread, and `host/web.c`
+hands the game's drawing calls over one at a time.
+
 Debugging aids: `MP2_TRACE=1` logs every Windows and Direct3D call. `MP2_WATCH=<return address>` and
 `MP2_WATCH_TARGET=<function address>` report one call site or callee with the text its arguments point at.
 `MP2_DUMP=<frame>` writes that frame's textured quads to `out/dump/`, and `tools/compose.py` turns them into a

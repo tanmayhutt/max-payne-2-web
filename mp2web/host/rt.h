@@ -22,7 +22,11 @@ void rt_cpuid_mmx(Cpu *c);            // the same CPU with MMX: for modules that
 typedef void (*GuestFn)(Cpu *);
 typedef struct FnEnt { uint32_t addr; GuestFn fn; } FnEnt;
 
+#ifdef __EMSCRIPTEN__
+#define MEM ((uint8_t *)0) // in the browser a guest address is the page's own memory address; host data lives above the guest's space
+#else
 extern uint8_t *MEM;
+#endif
 
 #define HOST_BASE 0xF0000000u // IAT slots of host imports hold HOST_BASE + 4*id
 

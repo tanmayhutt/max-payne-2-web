@@ -9,7 +9,11 @@
 #define HEAP_LO 0x40000000u
 #define HEAP_HI 0xA0000000u
 #define VA_LO 0xA0000000u
+#ifdef __EMSCRIPTEN__
+#define VA_HI 0xC0000000u // the host's own data starts here (GLOBAL_BASE in tools/build_web.py)
+#else
 #define VA_HI 0xE0000000u
+#endif
 #define FAKE_HEAP 0x00110000u
 #define EXE_DIR "C:\\MP2\\"
 

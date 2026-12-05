@@ -1,9 +1,10 @@
 #include "rt.h"
 #include <stdio.h>
 #include <stdlib.h>
+#ifndef __EMSCRIPTEN__
 #include <sys/mman.h>
-
 uint8_t *MEM;
+#endif
 uint32_t rt_host_id;
 int rt_trace;
 
@@ -175,8 +176,10 @@ uint32_t rt_sym(const char *module, const char *name) {
 void rt_init(const char *image_path) {
   if (getenv("MP2_WATCH_TARGET")) watch_target = (uint32_t)strtoul(getenv("MP2_WATCH_TARGET"), 0, 16);
   if (getenv("MP2_WATCH")) watch_ret = (uint32_t)strtoul(getenv("MP2_WATCH"), 0, 16);
+#ifndef __EMSCRIPTEN__
   MEM = mmap(0, 1ull << 32, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
   if (MEM == MAP_FAILED) { perror("mmap"); exit(2); }
+#endif
   FILE *f = fopen(image_path, "rb");
   if (!f) { perror(image_path); exit(2); }
   uint32_t n;
