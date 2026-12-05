@@ -52,14 +52,23 @@ Rebuild what changed and run the native build of the game (first build takes abo
 - Whole game: 98.6% of 2.1 million instructions translate. The rest is MMX/SSE/3DNow (mostly the Bink video
   library and optional fast paths) and bytes that are data, not code.
 - Whole game compiles and links natively. All 22 DLLs the EXE imports start. The EXE creates its window, loads
-  the Direct3D driver plug-in, creates the Direct3D device (1024x768, hardware T&L) and sets its first states.
+  the Direct3D driver plug-in and creates the Direct3D device (1024x768, hardware T&L).
+- The intro video (`movies/startup.bik`) plays at real speed, decoded by the game's own Bink library on its own
+  thread. A dumped frame shows the right picture. After it the game sets up input and loads its menu data.
+- Threads, locks, events and waits are real (`host/threads.c`). One game thread runs at a time.
 - Files and registry work: reads come from `gamedata/` (untouched), writes go to `userdata/`. The registry is
   kept in `userdata/registry.txt`.
 - The game starts with its own `-nodialog` switch. The video settings its launcher would save are seeded.
-- Current stop: `CreateThread`, called by the Bink video library for the intro movies.
-- Not done yet: threads, exceptions, drawing (the device records state and resources but draws nothing),
-  audio, input, WebAssembly build.
+- MMX is translated and tested (`tests/t_mmx.c`). Only the Bink library is told the CPU has it.
+- Not done yet: drawing (the device records state and resources but draws nothing), sound (the game is told
+  there is no sound device), real input events, C++ exceptions, WebAssembly build.
+
+Commands: `./build.sh` compiles, `./run.sh` compiles and runs (the game runs until stopped).
 
 Debugging aids: `MP2_TRACE=1` logs every Windows and Direct3D call. `MP2_WATCH=<return address>` and
 `MP2_WATCH_TARGET=<function address>` report one call site or callee with the text its arguments point at.
-`MP2_ARGS` replaces the game's command-line switches. `tools/stub.py name:args:result` adds a placeholder call.
+`MP2_DUMP=<frame>` writes that frame's textured quads to `out/dump/`, and `tools/compose.py` turns them into a
+PNG. `MP2_ARGS` replaces the game's command-line switches. `tools/stub.py name:args:result` adds a placeholder.
+
+The repository holds only the translator and host code. Game files, and everything generated from them
+(`game/`, `gamedata/`, `out/`, `userdata/`), are ignored and must never be committed.
