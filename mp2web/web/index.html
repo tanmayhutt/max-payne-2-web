@@ -47,6 +47,15 @@ async function put(game, path, data) { // data: a Blob or a ReadableStream
   const w = await fh.createWritable();
   if (data instanceof Blob) { await w.write(data); await w.close(); } else await data.pipeTo(w);
 }
+async function sizeOf(game, path) { // size of a file already copied, or -1
+  try {
+    let d = game;
+    const parts = path.split('/').filter(Boolean);
+    const name = parts.pop().toLowerCase();
+    for (const p of parts) d = await d.getDirectoryHandle(p.toLowerCase());
+    return (await (await d.getFileHandle(name)).getFile()).size;
+  } catch { return -1; }
+}
 async function finish(root, game) {
   await put(game, '.complete', new Blob(['1']));
   await root.getDirectoryHandle('save', { create: true });
@@ -86,9 +95,11 @@ async function copyLocal() {
   const files = await (await fetch('gamedata/files.json')).json();
   hide();
   for (let i = 0; i < files.length; i++) {
-    status(`Copying ${i + 1} of ${files.length}: ${files[i]}`);
     const r = await fetch('gamedata/' + files[i].split('/').map(encodeURIComponent).join('/'));
     if (!r.ok) throw new Error('cannot fetch ' + files[i]);
+    const size = Number(r.headers.get('content-length')) || 0;
+    status(`Copying ${i + 1} of ${files.length}: ${files[i]}` + (size >= 1048576 ? ` (${Math.round(size / 1048576)} MB)` : ''));
+    if (size && await sizeOf(game, files[i]) === size) { await r.body.cancel(); continue; } // already here from an earlier try
     await put(game, files[i], r.body);
   }
   await finish(root, game);
@@ -123,11 +134,16 @@ async function boot() {
   if (await haveGame(root)) { ready(); return; }
   status('The game files are not in this browser yet. Choose your own Max Payne 2 folder. The files are copied into this browser only and stay on this computer.');
   $('pick').hidden = false;
-  try { if ((await fetch('gamedata/files.json')).ok) $('local').hidden = false; } catch {}
-  if (params.has('autocopy')) copyLocal().catch(e => status('Copy failed: ' + e.message));
+  try {
+    if ((await fetch('gamedata/files.json')).ok) {
+      $('local').hidden = false;
+      if (!/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) $('local').textContent = 'Load the game from this server';
+    }
+  } catch {}
+  if (params.has('autocopy')) copyLocal().catch(e => status('Copy failed: ' + e.message + '. Reload the page to go on where it stopped.'));
 }
 $('pick').onclick = () => copyPicked().catch(e => status('Copy failed: ' + e.message));
-$('local').onclick = () => copyLocal().catch(e => status('Copy failed: ' + e.message));
+$('local').onclick = () => copyLocal().catch(e => status('Copy failed: ' + e.message + '. Reload the page to go on where it stopped.'));
 $('start').onclick = start;
 $('wipe').onclick = async () => {
   if (!confirm('Remove the game files from this browser? Saves are kept.')) return;

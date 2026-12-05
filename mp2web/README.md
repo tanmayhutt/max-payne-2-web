@@ -99,7 +99,7 @@ Needs Emscripten (`brew install emscripten`).
     python3 tools/serve.py         # then open http://127.0.0.1:8642/
 
 The page copies the game folder once into the browser's private storage (OPFS `game/`), either from a folder you
-pick or from the local server. Saves and settings go to OPFS `save/`. The server listens on this computer only.
+pick or from the local server. The copy from a server can be repeated after a failure: files that are already complete are skipped. Saves and settings go to OPFS `save/`. The server listens on this computer only.
 `?autostart=1` starts at once, `?nolock=1` leaves the mouse free, and any `MP2_*` debugging variable can be given
 as a URL parameter. Checked in a Chromium browser: intro video, menu, New Game, comic panels and the first level
 run, the keyboard moves Max, quick save writes the game's own save file to OPFS, and sound plays (intro video, menu music
