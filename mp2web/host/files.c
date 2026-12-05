@@ -9,6 +9,7 @@
 #include <ctype.h>
 #include <dirent.h>
 #include <errno.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/stat.h>
@@ -63,8 +64,9 @@ static void win_full(const char *in, char *out, size_t cap) {
 // The page starts the game before the large data files are in browser storage. Until one of them is, the game
 // reads it from the server piece by piece (HTTP ranges), exactly the bytes it asks for. game/.remote lists those
 // files: size, name in lower case, address. Once the page has saved a file, the stored copy is used instead.
-#define RBLOCK (1u << 20)
-#define RBLOCKS 96
+#define RBLOCK (1u << 18) // 256 KB: a small read far away costs little; reading on grows the request to 2 MB
+#define RBLOCKS 256
+#define RRUN 8
 typedef struct Remote { char name[260], url[700]; uint64_t size; uint32_t last, run; } Remote;
 typedef struct RFile { FILE *f; Remote *r; uint64_t pos; } RFile;
 typedef struct RBlk { Remote *r; uint32_t idx, len, age; uint8_t *data; } RBlk;
@@ -73,6 +75,13 @@ static int remote_n;
 static RFile rfiles[64];
 static RBlk rblks[RBLOCKS];
 static uint32_t rclock;
+static _Atomic int remote_busy, remote_reads;
+static _Atomic unsigned remote_kb;
+// For the page: 1 while the game waits for a piece of a file, plus a count of such reads. The page holds its own
+// background download back meanwhile, so the game gets the connection.
+EMSCRIPTEN_KEEPALIVE int mp2_remote_busy(void) { return remote_busy; }
+EMSCRIPTEN_KEEPALIVE int mp2_remote_reads(void) { return remote_reads; }
+EMSCRIPTEN_KEEPALIVE unsigned mp2_remote_kb(void) { return remote_kb; } // how much the game has read from the server
 
 EM_JS(int, remote_fetch, (const char *url, double off, int len, uint8_t *dst), {
   try {
@@ -131,8 +140,8 @@ static RBlk *rblk_slot(void) {
 }
 static RBlk *rblk_get(Remote *r, uint32_t idx) {
   for (int i = 0; i < RBLOCKS; i++) if (rblks[i].r == r && rblks[i].idx == idx) { rblks[i].age = ++rclock; return &rblks[i]; }
-  // Reading on from the last piece: ask for more at once, up to 4 MB. A jump elsewhere starts small again.
-  r->run = (r->last != 0xFFFFFFFFu && idx == r->last + 1) ? (r->run < 4 ? r->run * 2 : 4) : 1;
+  // Reading on from the last piece: ask for more at once, up to 2 MB. A jump elsewhere starts small again.
+  r->run = (r->last != 0xFFFFFFFFu && idx == r->last + 1) ? (r->run < RRUN ? r->run * 2 : RRUN) : 1;
   if (!r->run) r->run = 1;
   uint32_t total = (uint32_t)((r->size + RBLOCK - 1) / RBLOCK), n = r->run;
   if (idx >= total) return 0;
@@ -143,10 +152,14 @@ static RBlk *rblk_get(Remote *r, uint32_t idx) {
   if (off + want > r->size) want = r->size - off;
   uint8_t *tmp = malloc((size_t)want ? (size_t)want : 1);
   int got = -1;
+  remote_reads++;
+  remote_busy = 1;
   for (int tries = 0; tries < 6 && got < 0; tries++) {
     if (tries) usleep(400000u * (unsigned)tries);
     got = remote_fetch(r->url, (double)off, (int)want, tmp);
   }
+  remote_busy = 0;
+  if (got > 0) remote_kb += (unsigned)got / 1024;
   if (got < 0) { fprintf(stderr, "files: cannot read %s from the server (offset %llu)\n", r->name, (unsigned long long)off); free(tmp); return 0; }
   RBlk *first = 0;
   for (uint32_t k = 0; k < n && (uint64_t)k * RBLOCK < (uint64_t)got; k++) {

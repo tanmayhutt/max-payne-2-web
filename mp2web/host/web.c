@@ -40,7 +40,7 @@ void gfx_resource_freed(int index) { job.index = index; post(J_FREED); }
 
 // Main thread: run the jobs of one frame, then return so the browser can show it and deliver input.
 static void tick(void) {
-  double last = emscripten_get_now();
+  double last = emscripten_get_now(), entered = last;
   for (unsigned spin = 0;; spin++) {
     if (atomic_load(&job_state) == 1) {
       int kind = job.kind;
@@ -52,6 +52,7 @@ static void tick(void) {
       emscripten_atomic_notify(&job_state, 1);
       if (kind == J_PRESENT) return;
       last = emscripten_get_now();
+      if (last - entered > 8) return; // a long run of jobs without a frame end: let the browser handle input and timers
       spin = 0;
     } else if ((spin & 1023) == 1023 && emscripten_get_now() - last > 2) return; // idle: the game is busy elsewhere
   }

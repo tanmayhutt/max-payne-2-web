@@ -76,7 +76,12 @@
 // save/ holds everything the game writes. Names are stored in lower case because Windows ignores case.
 const $ = id => document.getElementById(id);
 const status = t => { $('status').textContent = t; if (document.body.classList.contains('playing')) hint(t, true); };
-const log = t => { const l = $('log'); l.textContent += t + '\n'; l.scrollTop = l.scrollHeight; console.log(t); };
+const log = t => { // appended, never rebuilt: a long log must not slow the page
+  const l = $('log');
+  l.append(t + '\n');
+  if (l.childNodes.length > 6000) for (let i = 0; i < 2000; i++) l.firstChild.remove();
+  if (!l.hidden) l.scrollTop = l.scrollHeight;
+};
 const params = new URLSearchParams(location.search);
 // On a hosted copy that also holds the game files, the page loads them and starts by itself. ?manual=1 turns that off.
 const hosted = !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) && !params.has('manual');
@@ -253,15 +258,42 @@ async function playFromServer(files) { // files: [name, size] with every size kn
   saveInBackground(game, big).catch(e => bg('Saving the game in this browser stopped: ' + e.message + '. It goes on at the next visit.', true));
 }
 function bg(t, stay) { const b = $('bg'); b.textContent = t; b.hidden = false; b.classList.remove('gone'); if (!stay) setTimeout(() => b.classList.add('gone'), 8000); }
+// The game's own reads come first: while it waits for a piece of a file, and for a moment after, this download holds back.
+const pause = ms => new Promise(r => setTimeout(r, ms));
+const gate = { reads: -1, until: 0 };
+function gameIsReading() {
+  const M = window.Module;
+  if (!M || !M._mp2_remote_busy) return false;
+  const reads = M._mp2_remote_reads();
+  if (M._mp2_remote_busy() || reads !== gate.reads) { gate.reads = reads; gate.until = performance.now() + 700; }
+  return performance.now() < gate.until;
+}
+async function saveOne(game, name, body) {
+  const parts = name.split('/').filter(Boolean);
+  const file = parts.pop().toLowerCase();
+  const w = await (await (await dirFor(game, parts)).getFileHandle(file, { create: true })).createWritable();
+  const reader = body.getReader();
+  try {
+    for (;;) {
+      while (gameIsReading()) await pause(120);
+      const { done, value } = await reader.read();
+      if (done) break;
+      prog.done += value.byteLength;
+      await w.write(value);
+    }
+    await w.close();
+  } catch (e) { try { await w.abort(); } catch {} throw e; }
+}
 async function saveInBackground(game, big) {
   const total = big.reduce((n, f) => n + f[1], 0);
   Object.assign(prog, { total, done: 0, moved: 0 });
   const timer = setInterval(() => bg(`Saving the game in this browser: ${Math.floor(prog.done / total * 100)}%`, true), 1000);
   try {
     for (const [name] of big) {
+      while (gameIsReading()) await pause(120);
       const r = await fetch('gamedata/' + name.split('/').map(encodeURIComponent).join('/'));
       if (!r.ok) throw new Error('cannot fetch ' + name);
-      await put(game, name, r.body, true);
+      await saveOne(game, name, r.body);
     }
     await put(game, '.complete', new Blob(['1']));
   } finally { clearInterval(timer); }

@@ -8,8 +8,10 @@ import json
 import os
 import re
 import sys
+import time
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
+slow = float(os.environ.get('MP2_SLOW', '0'))  # MB a second for /gamedata/, to imitate a real connection; 0: no limit
 here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 web, game = os.path.join(here, 'out', 'web'), os.path.join(here, 'gamedata')
 
@@ -55,14 +57,28 @@ class Handler(SimpleHTTPRequestHandler):
             with open(path, 'rb') as f:
                 f.seek(lo)
                 left = hi - lo + 1
-                while left > 0:
-                    chunk = f.read(min(left, 1 << 20))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    left -= len(chunk)
+                self.pace(f, left)
             return
         super().do_GET()
+
+    def pace(self, f, left):
+        step = 65536
+        if slow:
+            time.sleep(0.05)  # the delay before a reply starts
+        while left > 0:
+            chunk = f.read(min(left, step))
+            if not chunk:
+                break
+            self.wfile.write(chunk)
+            left -= len(chunk)
+            if slow:
+                time.sleep(len(chunk) / (slow * 1048576))
+
+    def copyfile(self, source, outputfile):
+        if slow and self.path.startswith('/gamedata/'):
+            self.pace(source, 1 << 62)
+        else:
+            super().copyfile(source, outputfile)
 
     def end_headers(self):
         self.send_header('Cross-Origin-Opener-Policy', 'same-origin')
