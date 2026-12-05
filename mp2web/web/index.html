@@ -30,6 +30,8 @@ const $ = id => document.getElementById(id);
 const status = t => { $('status').textContent = t; };
 const log = t => { const l = $('log'); l.textContent += t + '\n'; l.scrollTop = l.scrollHeight; console.log(t); };
 const params = new URLSearchParams(location.search);
+// On a hosted copy that also holds the game files, the page loads them and starts by itself. ?manual=1 turns that off.
+const hosted = !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) && !params.has('manual');
 
 async function dirFor(root, parts) {
   let d = root;
@@ -98,7 +100,7 @@ async function copyLocal() {
     const r = await fetch('gamedata/' + files[i].split('/').map(encodeURIComponent).join('/'));
     if (!r.ok) throw new Error('cannot fetch ' + files[i]);
     const size = Number(r.headers.get('content-length')) || 0;
-    status(`Copying ${i + 1} of ${files.length}: ${files[i]}` + (size >= 1048576 ? ` (${Math.round(size / 1048576)} MB)` : ''));
+    status(`${hosted ? 'Loading the game into this browser (once)' : 'Copying'} ${i + 1} of ${files.length}: ${files[i]}` + (size >= 1048576 ? ` (${Math.round(size / 1048576)} MB)` : ''));
     if (size && await sizeOf(game, files[i]) === size) { await r.body.cancel(); continue; } // already here from an earlier try
     await put(game, files[i], r.body);
   }
@@ -109,7 +111,7 @@ function ready() {
   hide();
   status('Game files are in this browser. Saves are kept in its storage too.');
   $('start').hidden = false; $('wipe').hidden = false;
-  if (params.has('autostart')) start();
+  if (params.has('autostart') || hosted) start();
 }
 function start() {
   hide();
@@ -134,13 +136,13 @@ async function boot() {
   if (await haveGame(root)) { ready(); return; }
   status('The game files are not in this browser yet. Choose your own Max Payne 2 folder. The files are copied into this browser only and stay on this computer.');
   $('pick').hidden = false;
-  try {
-    if ((await fetch('gamedata/files.json')).ok) {
-      $('local').hidden = false;
-      if (!/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)) $('local').textContent = 'Load the game from this server';
-    }
-  } catch {}
-  if (params.has('autocopy')) copyLocal().catch(e => status('Copy failed: ' + e.message + '. Reload the page to go on where it stopped.'));
+  let onServer = false;
+  try { onServer = (await fetch('gamedata/files.json')).ok; } catch {}
+  if (onServer) {
+    $('local').hidden = false;
+    if (hosted) $('local').textContent = 'Load the game from this server';
+  }
+  if (onServer && (hosted || params.has('autocopy'))) copyLocal().catch(e => status('Copy failed: ' + e.message + '. Reload the page to go on where it stopped.'));
 }
 $('pick').onclick = () => copyPicked().catch(e => status('Copy failed: ' + e.message));
 $('local').onclick = () => copyLocal().catch(e => status('Copy failed: ' + e.message + '. Reload the page to go on where it stopped.'));
