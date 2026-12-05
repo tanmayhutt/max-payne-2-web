@@ -2,36 +2,135 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Max Payne 2 Web</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Max Payne 2</title>
 <style>
-  body { margin: 0; background: #0c0c0d; color: #d6d6d6; font: 14px/1.5 system-ui, sans-serif; }
-  main { max-width: 1024px; margin: 0 auto; padding: 16px; }
-  canvas { display: none; width: 1024px; height: 768px; max-width: 100%; background: #000; outline: none; }
-  button { font: inherit; padding: 8px 14px; margin: 8px 8px 8px 0; background: #1f1f22; color: #eee; border: 1px solid #3a3a3f; border-radius: 4px; cursor: pointer; }
-  button:hover { background: #2a2a2e; }
-  button[hidden] { display: none; }
-  #log { white-space: pre-wrap; font: 12px/1.4 ui-monospace, monospace; color: #9a9a9a; max-height: 220px; overflow: auto; margin-top: 12px; }
+  :root { --bg: #0a0a0b; --ink: #e8e6e3; --dim: #8b8a88; --faint: #56555a; --line: #2a2a2e; --accent: #b3352b; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font: 15px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; overflow: hidden; }
+  [hidden] { display: none !important; }
+
+  /* The screen before the game: name, one message, one bar. */
+  #boot { position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; padding: 24px; text-align: center; }
+  .word { font-size: 13px; letter-spacing: 0.42em; text-transform: uppercase; color: var(--dim); margin: 0 0 6px 0.42em; }
+  .title { font-size: clamp(30px, 5vw, 46px); font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; margin: 0 0 34px; line-height: 1.1; }
+  .title b { color: var(--accent); font-weight: 700; }
+  #status { margin: 0; max-width: 520px; min-height: 1.5em; }
+  .bar { width: min(460px, 82vw); height: 3px; margin: 18px 0 14px; background: #ffffff1f; overflow: hidden; }
+  .bar i { display: block; height: 100%; background: var(--accent); transform: scaleX(var(--p, 0)); transform-origin: left; transition: transform 200ms linear; }
+  #detail { margin: 0; color: var(--dim); font-variant-numeric: tabular-nums; min-height: 1.5em; }
+  #detail span + span::before { content: ""; display: inline-block; width: 3px; height: 3px; border-radius: 50%; background: var(--faint); margin: 0 10px; vertical-align: middle; }
+  #file { margin: 6px 0 0; color: var(--faint); font: 12px/1.5 ui-monospace, "SF Mono", Menlo, monospace; min-height: 1.5em; max-width: 82vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  #note { margin: 22px 0 0; color: var(--dim); font-size: 13px; max-width: 460px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 10px; justify-content: center; margin-top: 22px; }
+  button { font: inherit; padding: 9px 18px; background: transparent; color: var(--ink); border: 1px solid var(--line); border-radius: 2px; cursor: pointer; transition: border-color 120ms, background 120ms; }
+  button:hover { border-color: var(--dim); background: #ffffff0a; }
+  button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.main { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.main:hover { background: #c53d32; border-color: #c53d32; }
+  button.quiet { border-color: transparent; color: var(--dim); padding: 9px 10px; }
+  .foot { position: fixed; left: 0; right: 0; bottom: 14px; display: flex; justify-content: center; gap: 14px; align-items: center; color: var(--faint); font-size: 12px; }
+  .foot button { font-size: 12px; padding: 2px 8px; border-color: transparent; color: var(--faint); }
+
+  /* The game: as large as fits, in its own 4:3 shape. */
+  #stage { position: fixed; inset: 0; display: none; align-items: center; justify-content: center; background: #000; }
+  body.playing #stage { display: flex; }
+  body.playing #boot, body.playing .foot { display: none; }
+  canvas { width: min(100vw, calc(100vh * 4 / 3)); height: min(100vh, calc(100vw * 3 / 4)); background: #000; outline: none; display: block; }
+  #hint { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); padding: 7px 14px; background: #000000b3; border: 1px solid var(--line); color: var(--ink); font-size: 13px; pointer-events: none; transition: opacity 400ms; }
+  #hint.gone { opacity: 0; }
+  #fs { position: fixed; top: 12px; right: 12px; z-index: 4; display: flex; align-items: center; gap: 8px; padding: 6px 10px; font-size: 12px; background: #00000099; border-color: #ffffff2e; color: #d8d7d5; opacity: 0.85; transition: opacity 300ms; }
+  #fs:hover { opacity: 1; background: #000000cc; }
+  #fs svg { width: 14px; height: 14px; }
+  :fullscreen #fs { opacity: 0; pointer-events: none; }
+  :fullscreen canvas { width: min(100vw, calc(100vh * 4 / 3)); height: min(100vh, calc(100vw * 3 / 4)); }
+  #bg { position: fixed; left: 12px; top: 12px; padding: 5px 10px; background: #00000099; color: #b9b8b6; font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; transition: opacity 600ms; z-index: 4; }
+  #bg.gone { opacity: 0; }
+  #log { position: fixed; left: 0; right: 0; bottom: 0; max-height: 40vh; overflow: auto; margin: 0; padding: 10px 14px; white-space: pre-wrap; text-align: left; font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: #a9a8a6; background: #000000e6; border-top: 1px solid var(--line); z-index: 5; }
 </style>
 </head>
 <body>
-<main>
+<main id="boot" role="status" aria-live="polite">
+  <p class="word">Browser port</p>
+  <h1 class="title">Max Payne <b>2</b></h1>
   <p id="status">Checking browser storage.</p>
-  <button id="pick" hidden>Choose your Max Payne 2 folder</button>
-  <button id="local" hidden>Copy from the local server</button>
-  <button id="start" hidden>Start</button>
-  <button id="wipe" hidden>Remove game files from this browser</button>
-  <canvas id="canvas" width="1024" height="768" tabindex="0"></canvas>
-  <div id="log"></div>
+  <div class="bar" id="bar" hidden><i></i></div>
+  <p id="detail" hidden></p>
+  <p id="file" hidden></p>
+  <div class="actions">
+    <button id="start" class="main" hidden>Play</button>
+    <button id="local" class="main" hidden>Copy from the local server</button>
+    <button id="pick" hidden>Choose your Max Payne 2 folder</button>
+    <button id="wipe" class="quiet" hidden>Remove game files from this browser</button>
+  </div>
+  <p id="note" hidden></p>
 </main>
+<div class="foot"><span>Personal port. Game files and saves stay in this browser.</span><button id="logbtn" type="button">Log (F2)</button></div>
+<div id="stage"><canvas id="canvas" width="1024" height="768" tabindex="0"></canvas><div id="hint" hidden></div>
+  <button id="fs" type="button" aria-label="Fullscreen"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg>Fullscreen</button></div>
+<div id="bg" hidden></div>
+<pre id="log" hidden></pre>
 <script>
 // Game files are copied once into this browser's private storage (OPFS): game/ holds the untouched game folder,
 // save/ holds everything the game writes. Names are stored in lower case because Windows ignores case.
 const $ = id => document.getElementById(id);
-const status = t => { $('status').textContent = t; };
+const status = t => { $('status').textContent = t; if (document.body.classList.contains('playing')) hint(t, true); };
 const log = t => { const l = $('log'); l.textContent += t + '\n'; l.scrollTop = l.scrollHeight; console.log(t); };
 const params = new URLSearchParams(location.search);
 // On a hosted copy that also holds the game files, the page loads them and starts by itself. ?manual=1 turns that off.
 const hosted = !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname) && !params.has('manual');
+const MB = 1048576;
+
+function note(t) { $('note').textContent = t || ''; $('note').hidden = !t; }
+function hint(t, stay) { const h = $('hint'); h.textContent = t; h.hidden = false; h.classList.remove('gone'); if (!stay) setTimeout(() => h.classList.add('gone'), 6000); }
+function fullscreen() { // the whole stage, so the picture keeps its shape with black at the sides
+  const el = $('stage');
+  if (document.fullscreenElement) return;
+  const p = (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el);
+  if (p && p.catch) p.catch(() => {});
+}
+function toggleLog() { $('log').hidden = !$('log').hidden; }
+
+// ---- progress of a copy: bytes where the sizes are known, otherwise files ----
+const prog = { on: false, total: 0, done: 0, moved: 0, index: 0, count: 0, file: '', samples: [], timer: 0 };
+function progStart(count, total) {
+  Object.assign(prog, { on: true, total, done: 0, moved: 0, index: 0, count, file: '', samples: [] });
+  for (const id of ['bar', 'detail', 'file']) $(id).hidden = false;
+  clearInterval(prog.timer);
+  prog.timer = setInterval(progDraw, 250);
+  progDraw();
+}
+function progStop() { prog.on = false; clearInterval(prog.timer); for (const id of ['bar', 'detail', 'file']) $(id).hidden = true; }
+function timeLeft(seconds) {
+  if (!isFinite(seconds)) return '';
+  if (seconds < 60) return 'under a minute left';
+  if (seconds < 3600) return `about ${Math.round(seconds / 60)} min left`;
+  return `about ${(seconds / 3600).toFixed(1)} h left`;
+}
+function progDraw() {
+  const now = performance.now();
+  prog.samples.push([now, prog.moved]);
+  while (prog.samples.length > 2 && now - prog.samples[0][0] > 6000) prog.samples.shift();
+  const [t0, m0] = prog.samples[0];
+  const speed = now - t0 > 900 ? (prog.moved - m0) / ((now - t0) / 1000) : 0; // bytes a second over the last few seconds
+  const part = prog.total ? Math.min(1, prog.done / prog.total) : prog.count ? prog.index / prog.count : 0;
+  $('bar').firstElementChild.style.setProperty('--p', part.toFixed(4));
+  const bits = [];
+  if (prog.total) bits.push(`${Math.floor(prog.done / MB).toLocaleString()} of ${Math.ceil(prog.total / MB).toLocaleString()} MB`);
+  else bits.push(`file ${Math.min(prog.index + 1, prog.count)} of ${prog.count}`);
+  bits.push(`${Math.floor(part * 100)}%`);
+  if (speed > 0) {
+    bits.push(`${(speed / MB).toFixed(speed < 10 * MB ? 1 : 0)} MB/s`);
+    if (prog.total) { const left = timeLeft((prog.total - prog.done) / speed); if (left) bits.push(left); }
+  }
+  const d = $('detail');
+  d.replaceChildren(...bits.map(b => Object.assign(document.createElement('span'), { textContent: b })));
+  $('file').textContent = prog.file;
+}
+function counted(stream) { // the same bytes, counted as they pass
+  return stream.pipeThrough(new TransformStream({ transform(chunk, c) { prog.done += chunk.byteLength; prog.moved += chunk.byteLength; c.enqueue(chunk); } }));
+}
 
 async function dirFor(root, parts) {
   let d = root;
@@ -42,12 +141,13 @@ async function haveGame(root) {
   try { const g = await root.getDirectoryHandle('game'); await g.getFileHandle('maxpayne2.exe'); await g.getFileHandle('.complete'); return true; }
   catch { return false; }
 }
-async function put(game, path, data) { // data: a Blob or a ReadableStream
+async function put(game, path, data, count) { // data: a Blob or a ReadableStream
   const parts = path.split('/').filter(Boolean);
   const name = parts.pop().toLowerCase();
   const fh = await (await dirFor(game, parts)).getFileHandle(name, { create: true });
   const w = await fh.createWritable();
-  if (data instanceof Blob) { await w.write(data); await w.close(); } else await data.pipeTo(w);
+  if (!count) { await w.write(data); await w.close(); return; }
+  await counted(data instanceof Blob ? data.stream() : data).pipeTo(w);
 }
 async function sizeOf(game, path) { // size of a file already copied, or -1
   try {
@@ -61,6 +161,7 @@ async function sizeOf(game, path) { // size of a file already copied, or -1
 async function finish(root, game) {
   await put(game, '.complete', new Blob(['1']));
   await root.getDirectoryHandle('save', { create: true });
+  progStop();
   ready();
 }
 async function walk(dir, prefix, out) {
@@ -78,47 +179,119 @@ function pickWithInput() { // browsers without the folder picker (Brave, Firefox
   });
 }
 async function copyPicked() {
-  let files = [];
-  if (window.showDirectoryPicker) await walk(await showDirectoryPicker(), '', files);
-  else files = await pickWithInput();
+  let picked = [];
+  if (window.showDirectoryPicker) await walk(await showDirectoryPicker(), '', picked);
+  else picked = await pickWithInput();
   const root = await navigator.storage.getDirectory();
   const game = await root.getDirectoryHandle('game', { create: true });
-  if (!files.some(f => f[0].toLowerCase() === 'maxpayne2.exe')) { status('That folder has no MaxPayne2.exe. Choose the folder that holds it.'); return; }
+  if (!picked.some(f => f[0].toLowerCase() === 'maxpayne2.exe')) { status('That folder has no MaxPayne2.exe. Choose the folder that holds it.'); return; }
   hide();
+  status('Copying the game into this browser.');
+  note('This happens once. The files stay on this computer.');
+  const files = [];
+  for (const [name, h] of picked) files.push([name, await h.getFile()]);
+  progStart(files.length, files.reduce((n, f) => n + f[1].size, 0));
   for (let i = 0; i < files.length; i++) {
-    status(`Copying ${i + 1} of ${files.length}: ${files[i][0]}`);
-    await put(game, files[i][0], await files[i][1].getFile());
+    prog.index = i; prog.file = files[i][0];
+    await put(game, files[i][0], files[i][1], true);
   }
   await finish(root, game);
 }
 async function copyLocal() {
   const root = await navigator.storage.getDirectory();
   const game = await root.getDirectoryHandle('game', { create: true });
-  const files = await (await fetch('gamedata/files.json')).json();
+  // files.json: a list of names, or of [name, size] pairs
+  const files = (await (await fetch('gamedata/files.json')).json()).map(f => Array.isArray(f) ? f : [f, 0]);
   hide();
+  status(hosted ? 'Loading the game into this browser.' : 'Copying the game into this browser.');
+  note('This happens once. Next time the game starts straight away.');
+  const known = files.every(f => f[1] > 0);
+  progStart(files.length, known ? files.reduce((n, f) => n + f[1], 0) : 0);
   for (let i = 0; i < files.length; i++) {
-    const r = await fetch('gamedata/' + files[i].split('/').map(encodeURIComponent).join('/'));
-    if (!r.ok) throw new Error('cannot fetch ' + files[i]);
-    const size = Number(r.headers.get('content-length')) || 0;
-    status(`${hosted ? 'Loading the game into this browser (once)' : 'Copying'} ${i + 1} of ${files.length}: ${files[i]}` + (size >= 1048576 ? ` (${Math.round(size / 1048576)} MB)` : ''));
-    if (size && await sizeOf(game, files[i]) === size) { await r.body.cancel(); continue; } // already here from an earlier try
-    await put(game, files[i], r.body);
+    const [name, listed] = files[i];
+    prog.index = i; prog.file = name;
+    if (listed && await sizeOf(game, name) === listed) { prog.done += listed; continue; } // already here from an earlier try
+    const r = await fetch('gamedata/' + name.split('/').map(encodeURIComponent).join('/'));
+    if (!r.ok) throw new Error('cannot fetch ' + name);
+    const size = listed || Number(r.headers.get('content-length')) || 0;
+    if (!listed && size && await sizeOf(game, name) === size) { await r.body.cancel(); continue; }
+    await put(game, name, r.body, true);
   }
   await finish(root, game);
+}
+// ---- play from the server: start at once, read the large files as the game needs them, save them meanwhile ----
+const BIG = 4 * MB;
+const order = [/mp2_data/i, /mp2_english/i, /mp2_sounds/i, /levels_a/i, /mp2_music/i, /levels_b/i, /levels_c/i]; // what the game needs first
+const rank = name => { const i = order.findIndex(r => r.test(name)); return i < 0 ? order.length : i; };
+async function playFromServer(files) { // files: [name, size] with every size known
+  const root = await navigator.storage.getDirectory();
+  const game = await root.getDirectoryHandle('game', { create: true });
+  hide();
+  status('Loading the game.');
+  note('');
+  const small = files.filter(f => f[1] < BIG);
+  progStart(small.length, small.reduce((n, f) => n + f[1], 0));
+  for (let i = 0; i < small.length; i++) {
+    const [name, size] = small[i];
+    prog.index = i; prog.file = name;
+    if (await sizeOf(game, name) === size) { prog.done += size; continue; }
+    const r = await fetch('gamedata/' + name.split('/').map(encodeURIComponent).join('/'));
+    if (!r.ok) throw new Error('cannot fetch ' + name);
+    await put(game, name, r.body, true);
+  }
+  const big = [];
+  for (const f of files.filter(f => f[1] >= BIG)) if (await sizeOf(game, f[0]) !== f[1]) big.push(f);
+  big.sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]);
+  // The list the game's file layer reads: size, name in lower case, address.
+  const lines = big.map(([name, size]) => `${size}\t${name.toLowerCase()}\t${new URL('gamedata/' + name.split('/').map(encodeURIComponent).join('/'), location.href).href}`);
+  await put(game, '.remote', new Blob([lines.join('\n') + (lines.length ? '\n' : '')]));
+  await root.getDirectoryHandle('save', { create: true });
+  progStop();
+  if (!big.length) { await put(game, '.complete', new Blob(['1'])); ready(); return; }
+  start();
+  if (params.has('nosave')) return; // testing: read everything from the server, save nothing
+  saveInBackground(game, big).catch(e => bg('Saving the game in this browser stopped: ' + e.message + '. It goes on at the next visit.', true));
+}
+function bg(t, stay) { const b = $('bg'); b.textContent = t; b.hidden = false; b.classList.remove('gone'); if (!stay) setTimeout(() => b.classList.add('gone'), 8000); }
+async function saveInBackground(game, big) {
+  const total = big.reduce((n, f) => n + f[1], 0);
+  Object.assign(prog, { total, done: 0, moved: 0 });
+  const timer = setInterval(() => bg(`Saving the game in this browser: ${Math.floor(prog.done / total * 100)}%`, true), 1000);
+  try {
+    for (const [name] of big) {
+      const r = await fetch('gamedata/' + name.split('/').map(encodeURIComponent).join('/'));
+      if (!r.ok) throw new Error('cannot fetch ' + name);
+      await put(game, name, r.body, true);
+    }
+    await put(game, '.complete', new Blob(['1']));
+  } finally { clearInterval(timer); }
+  bg('The game is saved in this browser. Next time it starts straight away.');
+}
+function copyFailed(e, again) {
+  clearInterval(prog.timer);
+  status('The copy stopped: ' + e.message + '.');
+  note('Nothing is lost. Files that are complete are kept, and the copy goes on from there.');
+  const b = $(again);
+  b.hidden = false; b.textContent = 'Try again';
 }
 function hide() { for (const id of ['pick', 'local', 'start', 'wipe']) $(id).hidden = true; }
 function ready() {
   hide();
-  status('Game files are in this browser. Saves are kept in its storage too.');
+  status('The game is in this browser. Saves are kept here too.');
+  note('');
   $('start').hidden = false; $('wipe').hidden = false;
   if (params.has('autostart') || hosted) start();
 }
 function start() {
   hide();
   status('Starting. The intro video plays first.');
+  document.body.classList.add('playing');
   const canvas = $('canvas');
-  canvas.style.display = 'block';
-  canvas.addEventListener('click', () => { canvas.focus(); if (!params.has('nolock')) canvas.requestPointerLock(); });
+  hint('Click the game for fullscreen, sound and mouse control. Esc leaves fullscreen.');
+  canvas.addEventListener('click', () => {
+    canvas.focus(); $('hint').classList.add('gone');
+    if (!params.has('nolock')) { if (!params.has('window')) fullscreen(); canvas.requestPointerLock(); } // ?window=1 keeps it in the page
+  });
   window.Module = {
     canvas,
     print: log, printErr: log,
@@ -134,19 +307,25 @@ async function boot() {
   if (!crossOriginIsolated) { status('This page must be served with cross-origin isolation headers. Use tools/serve.py.'); return; }
   const root = await navigator.storage.getDirectory();
   if (await haveGame(root)) { ready(); return; }
-  status('The game files are not in this browser yet. Choose your own Max Payne 2 folder. The files are copied into this browser only and stay on this computer.');
-  $('pick').hidden = false;
-  let onServer = false;
-  try { onServer = (await fetch('gamedata/files.json')).ok; } catch {}
-  if (onServer) {
-    $('local').hidden = false;
-    if (hosted) $('local').textContent = 'Load the game from this server';
+  let onServer = false, list = [];
+  try { const r = await fetch('gamedata/files.json'); onServer = r.ok; if (onServer) list = (await r.json()).map(f => Array.isArray(f) ? f : [f, 0]); } catch {}
+  if (onServer && list.every(f => f[1] > 0) && (hosted || params.has('stream'))) { // sizes known: start now, load as the game reads
+    $('local').onclick = () => playFromServer(list).catch(e => copyFailed(e, 'local'));
+    playFromServer(list).catch(e => copyFailed(e, 'local'));
+    return;
   }
-  if (onServer && (hosted || params.has('autocopy'))) copyLocal().catch(e => status('Copy failed: ' + e.message + '. Reload the page to go on where it stopped.'));
+  if (onServer && (hosted || params.has('autocopy'))) { copyLocal().catch(e => copyFailed(e, 'local')); return; }
+  status('The game files are not in this browser yet.');
+  note('Choose your own Max Payne 2 folder. The files are copied into this browser only and stay on this computer.');
+  $('pick').hidden = false;
+  $('local').hidden = !onServer;
 }
-$('pick').onclick = () => copyPicked().catch(e => status('Copy failed: ' + e.message));
-$('local').onclick = () => copyLocal().catch(e => status('Copy failed: ' + e.message + '. Reload the page to go on where it stopped.'));
+$('pick').onclick = () => copyPicked().catch(e => copyFailed(e, 'pick'));
+$('local').onclick = () => copyLocal().catch(e => copyFailed(e, 'local'));
 $('start').onclick = start;
+$('logbtn').onclick = toggleLog;
+$('fs').onclick = () => { fullscreen(); $('canvas').focus(); };
+addEventListener('keydown', e => { if (e.key === 'F2') { e.preventDefault(); toggleLog(); } });
 $('wipe').onclick = async () => {
   if (!confirm('Remove the game files from this browser? Saves are kept.')) return;
   await (await navigator.storage.getDirectory()).removeEntry('game', { recursive: true });

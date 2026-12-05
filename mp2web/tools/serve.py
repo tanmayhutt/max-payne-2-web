@@ -6,6 +6,7 @@ Listens on 127.0.0.1 only: the game files must not be reachable from the network
 """
 import json
 import os
+import re
 import sys
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
@@ -24,7 +25,7 @@ class Handler(SimpleHTTPRequestHandler):
 
     def do_GET(self):
         if self.path.split('?', 1)[0] == '/gamedata/files.json':
-            files = sorted(os.path.relpath(os.path.join(d, f), game).replace(os.sep, '/')
+            files = sorted([os.path.relpath(os.path.join(d, f), game).replace(os.sep, '/'), os.path.getsize(os.path.join(d, f))]
                            for d, _, fs in os.walk(game) for f in fs if f != '.DS_Store')
             body = json.dumps(files).encode()
             self.send_response(200)
@@ -32,6 +33,34 @@ class Handler(SimpleHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        rng = self.headers.get('Range', '')
+        m = re.fullmatch(r'bytes=(\d+)-(\d*)', rng.strip())
+        if m:  # a part of a file: the game reads large files from the server piece by piece
+            path = self.translate_path(self.path)
+            if not os.path.isfile(path):
+                self.send_error(404)
+                return
+            size = os.path.getsize(path)
+            lo = int(m.group(1))
+            hi = min(int(m.group(2)) if m.group(2) else size - 1, size - 1)
+            if lo > hi:
+                self.send_error(416)
+                return
+            self.send_response(206)
+            self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Range', f'bytes {lo}-{hi}/{size}')
+            self.send_header('Content-Length', str(hi - lo + 1))
+            self.end_headers()
+            with open(path, 'rb') as f:
+                f.seek(lo)
+                left = hi - lo + 1
+                while left > 0:
+                    chunk = f.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    left -= len(chunk)
             return
         super().do_GET()
 

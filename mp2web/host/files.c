@@ -4,6 +4,7 @@
 // game folder). Every write goes under userdata/, so the game data is never modified. Paths outside C:\MP2\
 // (saves in My Documents, temp files) live under userdata/<drive>/... . In the browser the same two roots become
 // the game/ and save/ folders of the page's private storage.
+#define _GNU_SOURCE
 #include "win32.h"
 #include <ctype.h>
 #include <dirent.h>
@@ -13,6 +14,9 @@
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 
 #define GAME_DIR "C:\\MP2"
 #define INVALID 0xFFFFFFFFu
@@ -54,6 +58,159 @@ static void win_full(const char *in, char *out, size_t cap) {
   for (int i = 0; i < n && o < cap; i++) o += (size_t)snprintf(out + o, cap - o, "\\%s", parts[i]);
 }
 
+#ifdef __EMSCRIPTEN__
+// ---- game files still on the server ------------------------------------------------------------------------
+// The page starts the game before the large data files are in browser storage. Until one of them is, the game
+// reads it from the server piece by piece (HTTP ranges), exactly the bytes it asks for. game/.remote lists those
+// files: size, name in lower case, address. Once the page has saved a file, the stored copy is used instead.
+#define RBLOCK (1u << 20)
+#define RBLOCKS 96
+typedef struct Remote { char name[260], url[700]; uint64_t size; uint32_t last, run; } Remote;
+typedef struct RFile { FILE *f; Remote *r; uint64_t pos; } RFile;
+typedef struct RBlk { Remote *r; uint32_t idx, len, age; uint8_t *data; } RBlk;
+static Remote *remotes;
+static int remote_n;
+static RFile rfiles[64];
+static RBlk rblks[RBLOCKS];
+static uint32_t rclock;
+
+EM_JS(int, remote_fetch, (const char *url, double off, int len, uint8_t *dst), {
+  try {
+    var x = new XMLHttpRequest();
+    x.open('GET', UTF8ToString(url >>> 0), false);
+    x.responseType = 'arraybuffer';
+    x.setRequestHeader('Range', 'bytes=' + off + '-' + (off + len - 1));
+    x.send();
+    if (x.status !== 206 && x.status !== 200) return -1;
+    var b = new Uint8Array(x.response);
+    if (x.status === 200) b = b.subarray(off, off + len); // a server without ranges sent the whole file
+    if (b.length > len) b = b.subarray(0, len);
+    HEAPU8.set(b, dst >>> 0);
+    return b.length;
+  } catch (e) { return -1; }
+});
+
+static void remote_load(void) {
+  char path[1100], line[1200];
+  snprintf(path, sizeof path, "%s/.remote", root_game);
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  while (fgets(line, sizeof line, f)) {
+    char *t1 = strchr(line, '\t'), *t2 = t1 ? strchr(t1 + 1, '\t') : 0;
+    if (!t2) continue;
+    *t1 = *t2 = 0;
+    t2[strcspn(t2 + 1, "\r\n") + 1] = 0;
+    remotes = realloc(remotes, (size_t)(remote_n + 1) * sizeof *remotes);
+    Remote *r = &remotes[remote_n++];
+    memset(r, 0, sizeof *r);
+    r->size = strtoull(line, 0, 10);
+    snprintf(r->name, sizeof r->name, "%s", t1 + 1);
+    snprintf(r->url, sizeof r->url, "%s", t2 + 1);
+    r->last = 0xFFFFFFFFu;
+  }
+  fclose(f);
+  if (remote_n) fprintf(stderr, "files: %d large game files are read from the server until the browser has saved them\n", remote_n);
+}
+static Remote *remote_find(const char *game_path) { // a host path under the game root
+  size_t rl = strlen(root_game);
+  if (!remote_n || strncmp(game_path, root_game, rl) || game_path[rl] != '/') return 0;
+  for (int i = 0; i < remote_n; i++) if (!strcasecmp(remotes[i].name, game_path + rl + 1)) return &remotes[i];
+  return 0;
+}
+// 1 while a listed file is not whole in browser storage. The page creates the stored file empty and fills it in
+// when its download ends, so a stored file of another size is not ready yet.
+static int remote_pending(const char *game_path) {
+  Remote *r = remote_find(game_path);
+  struct stat st;
+  return r && (stat(game_path, &st) || (uint64_t)st.st_size != r->size);
+}
+static RBlk *rblk_slot(void) {
+  RBlk *v = &rblks[0];
+  for (int i = 0; i < RBLOCKS; i++) { if (!rblks[i].r) return &rblks[i]; if (rblks[i].age < v->age) v = &rblks[i]; }
+  return v;
+}
+static RBlk *rblk_get(Remote *r, uint32_t idx) {
+  for (int i = 0; i < RBLOCKS; i++) if (rblks[i].r == r && rblks[i].idx == idx) { rblks[i].age = ++rclock; return &rblks[i]; }
+  // Reading on from the last piece: ask for more at once, up to 4 MB. A jump elsewhere starts small again.
+  r->run = (r->last != 0xFFFFFFFFu && idx == r->last + 1) ? (r->run < 4 ? r->run * 2 : 4) : 1;
+  if (!r->run) r->run = 1;
+  uint32_t total = (uint32_t)((r->size + RBLOCK - 1) / RBLOCK), n = r->run;
+  if (idx >= total) return 0;
+  if (idx + n > total) n = total - idx;
+  for (uint32_t k = 1; k < n; k++) // stop before a piece that is already here
+    for (int i = 0; i < RBLOCKS; i++) if (rblks[i].r == r && rblks[i].idx == idx + k) { n = k; break; }
+  uint64_t off = (uint64_t)idx * RBLOCK, want = (uint64_t)n * RBLOCK;
+  if (off + want > r->size) want = r->size - off;
+  uint8_t *tmp = malloc((size_t)want ? (size_t)want : 1);
+  int got = -1;
+  for (int tries = 0; tries < 6 && got < 0; tries++) {
+    if (tries) usleep(400000u * (unsigned)tries);
+    got = remote_fetch(r->url, (double)off, (int)want, tmp);
+  }
+  if (got < 0) { fprintf(stderr, "files: cannot read %s from the server (offset %llu)\n", r->name, (unsigned long long)off); free(tmp); return 0; }
+  RBlk *first = 0;
+  for (uint32_t k = 0; k < n && (uint64_t)k * RBLOCK < (uint64_t)got; k++) {
+    RBlk *b = rblk_slot();
+    if (!b->data) b->data = malloc(RBLOCK);
+    b->r = r; b->idx = idx + k; b->age = ++rclock;
+    b->len = (uint32_t)((uint64_t)got - (uint64_t)k * RBLOCK < RBLOCK ? (uint64_t)got - (uint64_t)k * RBLOCK : RBLOCK);
+    memcpy(b->data, tmp + (size_t)k * RBLOCK, b->len);
+    if (!k) first = b;
+  }
+  free(tmp);
+  r->last = idx + n - 1;
+  if (first) first->age = ++rclock;
+  return first;
+}
+static ssize_t rf_read(void *cookie, char *buf, size_t n) {
+  RFile *rf = cookie;
+  size_t done = 0;
+  while (done < n && rf->pos < rf->r->size) {
+    RBlk *b = rblk_get(rf->r, (uint32_t)(rf->pos / RBLOCK));
+    uint32_t in = (uint32_t)(rf->pos % RBLOCK);
+    if (!b || in >= b->len) break;
+    size_t take = b->len - in;
+    if (take > n - done) take = n - done;
+    memcpy(buf + done, b->data + in, take);
+    done += take; rf->pos += take;
+  }
+  return (ssize_t)done;
+}
+static int rf_seek(void *cookie, off_t *off, int whence) {
+  RFile *rf = cookie;
+  int64_t to = whence == SEEK_SET ? *off : whence == SEEK_CUR ? (int64_t)rf->pos + *off : (int64_t)rf->r->size + *off;
+  if (to < 0) return -1;
+  rf->pos = (uint64_t)to;
+  *off = (off_t)to;
+  return 0;
+}
+static int rf_close(void *cookie) { RFile *rf = cookie; rf->f = 0; rf->r = 0; return 0; }
+static FILE *remote_open(const char *game_path) {
+  Remote *r = remote_find(game_path);
+  if (!r) return 0;
+  for (int i = 0; i < 64; i++)
+    if (!rfiles[i].r) {
+      rfiles[i].r = r; rfiles[i].pos = 0;
+      cookie_io_functions_t io = {rf_read, 0, rf_seek, rf_close};
+      rfiles[i].f = fopencookie(&rfiles[i], "rb", io);
+      if (!rfiles[i].f) rfiles[i].r = 0;
+      return rfiles[i].f;
+    }
+  return 0;
+}
+static int remote_stat(FILE *f, struct stat *st) { // 1 if f is a file read from the server
+  for (int i = 0; i < 64; i++)
+    if (rfiles[i].r && rfiles[i].f == f) { memset(st, 0, sizeof *st); st->st_mode = S_IFREG | 0444; st->st_size = (off_t)rfiles[i].r->size; st->st_mtime = 1066000000; return 1; }
+  return 0;
+}
+#endif
+static int handle_stat(FILE *f, struct stat *st) {
+#ifdef __EMSCRIPTEN__
+  if (remote_stat(f, st)) return 0;
+#endif
+  return fstat(fileno(f), st);
+}
+
 // Host paths for a guest path: where a write goes (always under userdata) and, for game files, the read-only original.
 static void host_paths(const char *guest, char *user, char *game, size_t cap) {
   char full[1024];
@@ -77,6 +234,10 @@ static const char *host_existing(const char *guest, char *buf, size_t cap, struc
   char user[1100], game[1100];
   host_paths(guest, user, game, sizeof user);
   if (!stat(user, st)) { snprintf(buf, cap, "%s", user); return buf; }
+#ifdef __EMSCRIPTEN__
+  Remote *r = game[0] && remote_pending(game) ? remote_find(game) : 0; // not whole in the browser yet: read from the server
+  if (r) { memset(st, 0, sizeof *st); st->st_mode = S_IFREG | 0444; st->st_size = (off_t)r->size; st->st_mtime = 1066000000; snprintf(buf, cap, "%s", game); return buf; }
+#endif
   if (game[0] && !stat(game, st)) { snprintf(buf, cap, "%s", game); return buf; }
   return 0;
 }
@@ -107,7 +268,11 @@ static void k_CreateFileA(Cpu *c) { // (name, access, share, security, dispositi
   if (have && S_ISDIR(st.st_mode)) { last_error = 5; RET(7, INVALID); }
   if (!writes) {
     if (!have || disp != 3) { if (rt_trace) fprintf(stderr, "  open \"%s\": not found\n", name); last_error = 2; RET(7, INVALID); }
+#ifdef __EMSCRIPTEN__
+    f = remote_pending(have) ? remote_open(have) : fopen(have, "rb");
+#else
     f = fopen(have, "rb");
+#endif
   } else {
     if (disp == 1 && have) { last_error = 80; RET(7, INVALID); }
     if ((disp == 3 || disp == 5) && !have) { last_error = 2; RET(7, INVALID); }
@@ -189,7 +354,7 @@ static void k_GetFileType(Cpu *c) { RET(1, file_of(ARG(0)) ? 1 : 0); }
 static void k_GetFileTime(Cpu *c) {
   FILE *f = file_of(ARG(0));
   struct stat st;
-  if (!f || fstat(fileno(f), &st)) RET(4, 0);
+  if (!f || handle_stat(f, &st)) RET(4, 0);
   for (int i = 1; i <= 3; i++) if (ARG(i)) w64(ARG(i), filetime(st.st_mtime));
   RET(4, 1);
 }
@@ -197,7 +362,7 @@ static void k_GetFileInformationByHandle(Cpu *c) {
   FILE *f = file_of(ARG(0));
   struct stat st;
   uint32_t o = ARG(1);
-  if (!f || fstat(fileno(f), &st)) RET(2, 0);
+  if (!f || handle_stat(f, &st)) RET(2, 0);
   memset(P(o), 0, 52);
   w32(o, 0x20); w64(o + 4, filetime(st.st_mtime)); w64(o + 12, filetime(st.st_mtime)); w64(o + 20, filetime(st.st_mtime));
   w32(o + 28, 0x12345678); w32(o + 32, (uint32_t)((uint64_t)st.st_size >> 32)); w32(o + 36, (uint32_t)st.st_size); w32(o + 40, 1);
@@ -241,6 +406,20 @@ static int wild(const char *pat, const char *s) { // Windows wildcards, case-ins
   return wild(pat + 1, s + 1);
 }
 static void add_names(Find *fd, const char *hostdir, const char *mask) {
+#ifdef __EMSCRIPTEN__
+  for (int i = 0; i < remote_n; i++) { // files still on the server belong to the listing too
+    char full[1100];
+    snprintf(full, sizeof full, "%s/%s", root_game, remotes[i].name);
+    char *base = strrchr(full, '/');
+    *base++ = 0;
+    if (strcasecmp(full, hostdir) || !wild(mask, base) || strlen(base) >= 260) continue;
+    int dup = 0;
+    for (int k = 0; k < fd->n; k++) if (!strcasecmp(fd->names[k], base)) dup = 1;
+    if (dup) continue;
+    fd->names = realloc(fd->names, (size_t)(fd->n + 1) * 260);
+    strcpy(fd->names[fd->n++], base);
+  }
+#endif
   DIR *d = opendir(hostdir);
   if (!d) return;
   struct dirent *e;
@@ -612,5 +791,8 @@ void files_init(void) {
   if (getenv("MP2_GAMEDATA")) root_game = getenv("MP2_GAMEDATA");
   if (getenv("MP2_USERDATA")) root_user = getenv("MP2_USERDATA");
   mkdir(root_user, 0755);
+#ifdef __EMSCRIPTEN__
+  remote_load();
+#endif
   reg_load();
 }
