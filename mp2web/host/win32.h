@@ -15,6 +15,12 @@ int win32_start_module(Cpu *c, const ModEnt *m); // entry points of its imports,
 void d3d8_init(void);
 void window_init(void);
 void dinput_init(void);
+void window_key(uint32_t vk, uint32_t scan, int down, uint32_t ch); // input from the host, as Windows messages
+void window_mouse_move(int x, int y, int relative);
+void window_mouse_button(int button, int down);
+void input_key(uint8_t dik, int down);   // input from the host: DirectInput key code
+void input_mouse_move(int dx, int dy, int dz);
+void input_mouse_button(int button, int down);
 void threads_init(Cpu *main_cpu);       // last: the caller becomes the game's main thread
 int threads_close_handle(uint32_t h);   // 1 if the handle was an event, mutex, semaphore or thread
 // A COM object in guest memory whose methods are host functions: `impl[i]` or, where that is 0, a trap that names the method.

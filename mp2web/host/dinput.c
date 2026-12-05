@@ -3,11 +3,41 @@
 #include "win32.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 
 #define DI_OK 0u
-uint8_t input_keys[256];             // DirectInput scan codes, 0x80 when down
-int32_t input_mouse_dx, input_mouse_dy, input_mouse_dz; // movement since the last read
-uint8_t input_mouse_buttons[8];
+static uint8_t input_keys[256];      // DirectInput scan codes, 0x80 when down
+static int32_t input_mouse_dx, input_mouse_dy, input_mouse_dz; // movement since the last read
+static uint8_t input_mouse_buttons[8];
+
+// Buffered events, as GetDeviceData hands them out: (offset, value, time, sequence).
+typedef struct Event { uint32_t ofs, data, time, seq; } Event;
+static Event queue[3][256];
+static unsigned qhead[3], qtail[3], seq;
+static void push(int dev, uint32_t ofs, uint32_t data) {
+  if (qtail[dev] - qhead[dev] == 256) qhead[dev]++; // full: drop the oldest
+  Event *e = &queue[dev][qtail[dev]++ & 255];
+  e->ofs = ofs; e->data = data; e->time = (uint32_t)(clock() * 1000 / CLOCKS_PER_SEC); e->seq = seq++;
+}
+// The host's input source (window events, later browser events) calls these.
+void input_key(uint8_t dik, int down) {
+  uint8_t v = down ? 0x80 : 0;
+  if (!dik || input_keys[dik] == v) return;
+  input_keys[dik] = v;
+  push(1, dik, v);
+}
+void input_mouse_move(int dx, int dy, int dz) {
+  input_mouse_dx += dx; input_mouse_dy += dy; input_mouse_dz += dz;
+  if (dx) push(2, 0, (uint32_t)dx);
+  if (dy) push(2, 4, (uint32_t)dy);
+  if (dz) push(2, 8, (uint32_t)dz);
+}
+void input_mouse_button(int button, int down) {
+  uint8_t v = down ? 0x80 : 0;
+  if (button < 0 || button > 7 || input_mouse_buttons[button] == v) return;
+  input_mouse_buttons[button] = v;
+  push(2, 12 + (uint32_t)button, v);
+}
 
 enum { DEV_KEYBOARD = 1, DEV_MOUSE = 2 };
 static uint32_t vt_device, the_dinput;
@@ -51,7 +81,18 @@ static void dd_GetDeviceState(Cpu *c) { // (this, bytes, data)
   }
   RET(3, DI_OK);
 }
-static void dd_GetDeviceData(Cpu *c) { w32(ARG(3), 0); RET(5, DI_OK); } // (this, item size, items, count in/out, flags): no buffered events
+static void dd_GetDeviceData(Cpu *c) { // (this, item size, items or null, count in/out, flags: 1 = peek)
+  uint32_t dev = r32(ARG(0) + 4), size = ARG(1), out = ARG(2), want = r32(ARG(3)), n = 0;
+  unsigned h = qhead[dev];
+  while (n < want && h != qtail[dev]) {
+    Event *e = &queue[dev][h++ & 255];
+    if (out) { w32(out + n * size, e->ofs); w32(out + n * size + 4, e->data); w32(out + n * size + 8, e->time); w32(out + n * size + 12, e->seq); }
+    n++;
+  }
+  if (!(ARG(4) & 1)) qhead[dev] = h;
+  w32(ARG(3), n);
+  RET(5, DI_OK);
+}
 static void dd_SetDataFormat(Cpu *c) { RET(2, DI_OK); }
 static void dd_SetEventNotification(Cpu *c) { RET(2, DI_OK); }
 static void dd_SetCooperativeLevel(Cpu *c) { RET(3, DI_OK); }

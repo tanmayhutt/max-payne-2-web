@@ -6,67 +6,65 @@
 #include <stdio.h>
 #include <stdlib.h>
 
-typedef struct Light { int used, on; uint8_t data[104]; } Light;
-static struct Device {
-  uint32_t obj, d3d, refs;
-  uint32_t adapter, devtype, hwnd, flags;
-  uint32_t pp[13];              // D3DPRESENT_PARAMETERS
-  uint32_t rs[256];             // render states
-  uint32_t tss[8][32];          // texture stage states
-  float xf[512][16];            // transforms
-  uint8_t viewport[24], material[68];
-  float clip[6][4];
-  Light lights[64];
-  uint8_t gamma[1536];
-  uint32_t frames;
-  int in_scene;
-} dev;
+struct Device d3d_dev;
 
-static void dv_AddRef(Cpu *c) { RET(1, ++dev.refs); }
-static void dv_Release(Cpu *c) { if (dev.refs) dev.refs--; RET(1, dev.refs); }
+static void dv_AddRef(Cpu *c) { RET(1, ++d3d_dev.refs); }
+static void dv_Release(Cpu *c) { if (d3d_dev.refs) d3d_dev.refs--; RET(1, d3d_dev.refs); }
 static void dv_TestCooperativeLevel(Cpu *c) { RET(1, D3D_OK); }
 static void dv_GetAvailableTextureMem(Cpu *c) { RET(1, 512u << 20); }
 static void dv_ResourceManagerDiscardBytes(Cpu *c) { RET(2, D3D_OK); }
-static void dv_GetDirect3D(Cpu *c) { w32(ARG(1), dev.d3d); RET(2, D3D_OK); }
+static void dv_GetDirect3D(Cpu *c) { w32(ARG(1), d3d_dev.d3d); RET(2, D3D_OK); }
 static void dv_GetDeviceCaps(Cpu *c) { d3d8_fill_caps(ARG(1)); RET(2, D3D_OK); }
 static void dv_GetDisplayMode(Cpu *c) { // (this, D3DDISPLAYMODE*)
   uint32_t o = ARG(1);
-  w32(o, dev.pp[0]); w32(o + 4, dev.pp[1]); w32(o + 8, 60); w32(o + 12, 22); // X8R8G8B8
+  w32(o, d3d_dev.pp[0]); w32(o + 4, d3d_dev.pp[1]); w32(o + 8, 60); w32(o + 12, 22); // X8R8G8B8
   RET(2, D3D_OK);
 }
 static void dv_GetCreationParameters(Cpu *c) {
   uint32_t o = ARG(1);
-  w32(o, dev.adapter); w32(o + 4, dev.devtype); w32(o + 8, dev.hwnd); w32(o + 12, dev.flags);
+  w32(o, d3d_dev.adapter); w32(o + 4, d3d_dev.devtype); w32(o + 8, d3d_dev.hwnd); w32(o + 12, d3d_dev.flags);
   RET(2, D3D_OK);
 }
 static void dv_SetCursorPosition(Cpu *c) { RET(4, 0); }
 static void dv_ShowCursor(Cpu *c) { RET(2, 0); }
 static void dv_Reset(Cpu *c) { // (this, D3DPRESENT_PARAMETERS*)
-  for (int i = 0; i < 13; i++) dev.pp[i] = r32(ARG(1) + 4 * (uint32_t)i);
-  fprintf(stderr, "IDirect3DDevice8::Reset %ux%u windowed=%u\n", dev.pp[0], dev.pp[1], dev.pp[7]);
-  d3d8_res_reset(dev.obj, dev.pp);
+  for (int i = 0; i < 13; i++) d3d_dev.pp[i] = r32(ARG(1) + 4 * (uint32_t)i);
+  fprintf(stderr, "IDirect3DDevice8::Reset %ux%u windowed=%u\n", d3d_dev.pp[0], d3d_dev.pp[1], d3d_dev.pp[7]);
+  d3d8_res_reset(d3d_dev.obj, d3d_dev.pp);
   RET(2, D3D_OK);
 }
 uint32_t d3d8_frame;
-static void dv_Present(Cpu *c) { dev.frames++; d3d8_frame++; RET(5, D3D_OK); }
-static void dv_SetGammaRamp(Cpu *c) { memcpy(dev.gamma, P(ARG(2)), sizeof dev.gamma); RET(3, 0); }
-static void dv_GetGammaRamp(Cpu *c) { memcpy(P(ARG(1)), dev.gamma, sizeof dev.gamma); RET(2, 0); }
-static void dv_BeginScene(Cpu *c) { dev.in_scene = 1; RET(1, D3D_OK); }
-static void dv_EndScene(Cpu *c) { dev.in_scene = 0; RET(1, D3D_OK); }
-static void dv_Clear(Cpu *c) { RET(7, D3D_OK); } // (this, count, rects, flags, colour, z, stencil)
+static void dv_Present(Cpu *c) {
+  static int from = -2; // MP2_TRACE_FROM=<frame>: start logging calls at that frame
+  if (from == -2) { const char *e = getenv("MP2_TRACE_FROM"); from = e ? atoi(e) : -1; }
+  gfx_present(); d3d_dev.frames++; d3d8_frame++;
+  if (from >= 0 && d3d8_frame == (uint32_t)from) rt_trace = 1;
+  RET(5, D3D_OK);
+}
+static void dv_SetGammaRamp(Cpu *c) { memcpy(d3d_dev.gamma, P(ARG(2)), sizeof d3d_dev.gamma); RET(3, 0); }
+static void dv_GetGammaRamp(Cpu *c) { memcpy(P(ARG(1)), d3d_dev.gamma, sizeof d3d_dev.gamma); RET(2, 0); }
+static void dv_BeginScene(Cpu *c) { d3d_dev.in_scene = 1; RET(1, D3D_OK); }
+static void dv_EndScene(Cpu *c) { d3d_dev.in_scene = 0; RET(1, D3D_OK); }
+static void dv_Clear(Cpu *c) { // (this, count, rects, flags, colour, z, stencil)
+  uint32_t zb = ARG(5);
+  float z;
+  memcpy(&z, &zb, 4);
+  gfx_clear(ARG(1), ARG(2), ARG(3), ARG(4), z, ARG(6));
+  RET(7, D3D_OK);
+}
 
 static void dv_SetTransform(Cpu *c) { // (this, which, D3DMATRIX*)
-  if (ARG(1) < 512) memcpy(dev.xf[ARG(1)], P(ARG(2)), 64);
+  if (ARG(1) < 512) memcpy(d3d_dev.xf[ARG(1)], P(ARG(2)), 64);
   RET(3, D3D_OK);
 }
 static void dv_GetTransform(Cpu *c) {
   if (ARG(1) >= 512) RET(3, D3DERR_INVALIDCALL);
-  memcpy(P(ARG(2)), dev.xf[ARG(1)], 64);
+  memcpy(P(ARG(2)), d3d_dev.xf[ARG(1)], 64);
   RET(3, D3D_OK);
 }
 static void dv_MultiplyTransform(Cpu *c) { // new = given * current
   if (ARG(1) >= 512) RET(3, D3DERR_INVALIDCALL);
-  float a[16], r[16], *b = dev.xf[ARG(1)];
+  float a[16], r[16], *b = d3d_dev.xf[ARG(1)];
   memcpy(a, P(ARG(2)), 64);
   for (int i = 0; i < 4; i++)
     for (int j = 0; j < 4; j++) {
@@ -77,49 +75,49 @@ static void dv_MultiplyTransform(Cpu *c) { // new = given * current
   memcpy(b, r, 64);
   RET(3, D3D_OK);
 }
-static void dv_SetViewport(Cpu *c) { memcpy(dev.viewport, P(ARG(1)), 24); RET(2, D3D_OK); }
-static void dv_GetViewport(Cpu *c) { memcpy(P(ARG(1)), dev.viewport, 24); RET(2, D3D_OK); }
-static void dv_SetMaterial(Cpu *c) { memcpy(dev.material, P(ARG(1)), 68); RET(2, D3D_OK); }
-static void dv_GetMaterial(Cpu *c) { memcpy(P(ARG(1)), dev.material, 68); RET(2, D3D_OK); }
+static void dv_SetViewport(Cpu *c) { memcpy(d3d_dev.viewport, P(ARG(1)), 24); RET(2, D3D_OK); }
+static void dv_GetViewport(Cpu *c) { memcpy(P(ARG(1)), d3d_dev.viewport, 24); RET(2, D3D_OK); }
+static void dv_SetMaterial(Cpu *c) { memcpy(d3d_dev.material, P(ARG(1)), 68); RET(2, D3D_OK); }
+static void dv_GetMaterial(Cpu *c) { memcpy(P(ARG(1)), d3d_dev.material, 68); RET(2, D3D_OK); }
 static void dv_SetLight(Cpu *c) { // (this, index, D3DLIGHT8*)
   if (ARG(1) >= 64) RET(3, D3DERR_INVALIDCALL);
-  dev.lights[ARG(1)].used = 1;
-  memcpy(dev.lights[ARG(1)].data, P(ARG(2)), 104);
+  d3d_dev.lights[ARG(1)].used = 1;
+  memcpy(d3d_dev.lights[ARG(1)].data, P(ARG(2)), 104);
   RET(3, D3D_OK);
 }
 static void dv_GetLight(Cpu *c) {
-  if (ARG(1) >= 64 || !dev.lights[ARG(1)].used) RET(3, D3DERR_INVALIDCALL);
-  memcpy(P(ARG(2)), dev.lights[ARG(1)].data, 104);
+  if (ARG(1) >= 64 || !d3d_dev.lights[ARG(1)].used) RET(3, D3DERR_INVALIDCALL);
+  memcpy(P(ARG(2)), d3d_dev.lights[ARG(1)].data, 104);
   RET(3, D3D_OK);
 }
 static void dv_LightEnable(Cpu *c) {
   if (ARG(1) >= 64) RET(3, D3DERR_INVALIDCALL);
-  dev.lights[ARG(1)].on = ARG(2) != 0;
+  d3d_dev.lights[ARG(1)].on = ARG(2) != 0;
   RET(3, D3D_OK);
 }
 static void dv_GetLightEnable(Cpu *c) {
   if (ARG(1) >= 64) RET(3, D3DERR_INVALIDCALL);
-  w32(ARG(2), (uint32_t)dev.lights[ARG(1)].on);
+  w32(ARG(2), (uint32_t)d3d_dev.lights[ARG(1)].on);
   RET(3, D3D_OK);
 }
 static void dv_SetClipPlane(Cpu *c) {
   if (ARG(1) >= 6) RET(3, D3DERR_INVALIDCALL);
-  memcpy(dev.clip[ARG(1)], P(ARG(2)), 16);
+  memcpy(d3d_dev.clip[ARG(1)], P(ARG(2)), 16);
   RET(3, D3D_OK);
 }
 static void dv_GetClipPlane(Cpu *c) {
   if (ARG(1) >= 6) RET(3, D3DERR_INVALIDCALL);
-  memcpy(P(ARG(2)), dev.clip[ARG(1)], 16);
+  memcpy(P(ARG(2)), d3d_dev.clip[ARG(1)], 16);
   RET(3, D3D_OK);
 }
-static void dv_SetRenderState(Cpu *c) { if (ARG(1) < 256) dev.rs[ARG(1)] = ARG(2); RET(3, D3D_OK); }
-static void dv_GetRenderState(Cpu *c) { w32(ARG(2), ARG(1) < 256 ? dev.rs[ARG(1)] : 0); RET(3, D3D_OK); }
+static void dv_SetRenderState(Cpu *c) { if (ARG(1) < 256) d3d_dev.rs[ARG(1)] = ARG(2); RET(3, D3D_OK); }
+static void dv_GetRenderState(Cpu *c) { w32(ARG(2), ARG(1) < 256 ? d3d_dev.rs[ARG(1)] : 0); RET(3, D3D_OK); }
 static void dv_SetTextureStageState(Cpu *c) { // (this, stage, type, value)
-  if (ARG(1) < 8 && ARG(2) < 32) dev.tss[ARG(1)][ARG(2)] = ARG(3);
+  if (ARG(1) < 8 && ARG(2) < 32) d3d_dev.tss[ARG(1)][ARG(2)] = ARG(3);
   RET(4, D3D_OK);
 }
 static void dv_GetTextureStageState(Cpu *c) {
-  w32(ARG(3), ARG(1) < 8 && ARG(2) < 32 ? dev.tss[ARG(1)][ARG(2)] : 0);
+  w32(ARG(3), ARG(1) < 8 && ARG(2) < 32 ? d3d_dev.tss[ARG(1)][ARG(2)] : 0);
   RET(4, D3D_OK);
 }
 static void dv_ValidateDevice(Cpu *c) { w32(ARG(1), 1); RET(2, D3D_OK); }
@@ -127,8 +125,8 @@ static void dv_ValidateDevice(Cpu *c) { w32(ARG(1), 1); RET(2, D3D_OK); }
 // The values Direct3D 8 starts with, for the states a game may read before setting them.
 static void default_state(void) {
   static const float ident[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};
-  for (int i = 0; i < 512; i++) memcpy(dev.xf[i], ident, 64);
-  uint32_t *r = dev.rs;
+  for (int i = 0; i < 512; i++) memcpy(d3d_dev.xf[i], ident, 64);
+  uint32_t *r = d3d_dev.rs;
   float one = 1.0f, f64 = 64.0f;
   uint32_t one_bits, f64_bits;
   memcpy(&one_bits, &one, 4);
@@ -163,7 +161,7 @@ static void default_state(void) {
   r[168] = 0xF;      // COLORWRITEENABLE
   r[171] = 1;        // BLENDOP add
   for (uint32_t s = 0; s < 8; s++) {
-    uint32_t *t = dev.tss[s];
+    uint32_t *t = d3d_dev.tss[s];
     t[1] = s ? 1 : 4; // COLOROP: modulate on stage 0, disabled after
     t[2] = 2;         // COLORARG1 texture
     t[3] = 1;         // COLORARG2 current
@@ -177,7 +175,7 @@ static void default_state(void) {
     t[28] = 1;                       // RESULTARG current
   }
   for (int i = 0; i < 256; i++)
-    for (int k = 0; k < 3; k++) { dev.gamma[2 * (256 * k + i)] = (uint8_t)i; dev.gamma[2 * (256 * k + i) + 1] = (uint8_t)i; }
+    for (int k = 0; k < 3; k++) { d3d_dev.gamma[2 * (256 * k + i)] = (uint8_t)i; d3d_dev.gamma[2 * (256 * k + i) + 1] = (uint8_t)i; }
 }
 
 static const char *const dev_methods[97] = {
@@ -210,22 +208,22 @@ void d3d8_create_device(Cpu *c) { // IDirect3D8::CreateDevice(this, adapter, typ
   impl[64] = dv_ValidateDevice;
   d3d8_res_methods(impl);
   uint32_t pp = ARG(5);
-  if (dev.obj) { fprintf(stderr, "IDirect3D8::CreateDevice: a device already exists\n"); RET(7, D3DERR_INVALIDCALL); }
-  memset(&dev, 0, sizeof dev);
-  dev.d3d = ARG(0); dev.adapter = ARG(1); dev.devtype = ARG(2); dev.hwnd = ARG(3); dev.flags = ARG(4);
-  for (int i = 0; i < 13; i++) dev.pp[i] = r32(pp + 4 * (uint32_t)i);
-  if (!dev.pp[3]) { dev.pp[3] = 1; w32(pp + 12, 1); } // back buffer count
+  if (d3d_dev.obj) { fprintf(stderr, "IDirect3D8::CreateDevice: a device already exists\n"); RET(7, D3DERR_INVALIDCALL); }
+  memset(&d3d_dev, 0, sizeof d3d_dev);
+  d3d_dev.d3d = ARG(0); d3d_dev.adapter = ARG(1); d3d_dev.devtype = ARG(2); d3d_dev.hwnd = ARG(3); d3d_dev.flags = ARG(4);
+  for (int i = 0; i < 13; i++) d3d_dev.pp[i] = r32(pp + 4 * (uint32_t)i);
+  if (!d3d_dev.pp[3]) { d3d_dev.pp[3] = 1; w32(pp + 12, 1); } // back buffer count
   default_state();
-  uint32_t vp[6] = {0, 0, dev.pp[0], dev.pp[1], 0, 0};
-  memcpy(dev.viewport, vp, 24);
+  uint32_t vp[6] = {0, 0, d3d_dev.pp[0], d3d_dev.pp[1], 0, 0};
+  memcpy(d3d_dev.viewport, vp, 24);
   float one = 1.0f;
-  memcpy(dev.viewport + 20, &one, 4);
-  dev.refs = 1;
-  dev.obj = com_object("IDirect3DDevice8", dev_methods, impl, 97, 0);
+  memcpy(d3d_dev.viewport + 20, &one, 4);
+  d3d_dev.refs = 1;
+  d3d_dev.obj = com_object("IDirect3DDevice8", dev_methods, impl, 97, 0);
   fprintf(stderr, "IDirect3D8::CreateDevice type=%u window=%x flags=%x: %ux%u format=%u back buffers=%u multisample=%u swap=%u windowed=%u depth=%u/%u refresh=%u interval=%x\n",
-          dev.devtype, dev.hwnd, dev.flags, dev.pp[0], dev.pp[1], dev.pp[2], dev.pp[3], dev.pp[4], dev.pp[5], dev.pp[7], dev.pp[8], dev.pp[9],
-          dev.pp[11], dev.pp[12]);
-  d3d8_res_reset(dev.obj, dev.pp);
-  w32(ARG(6), dev.obj);
+          d3d_dev.devtype, d3d_dev.hwnd, d3d_dev.flags, d3d_dev.pp[0], d3d_dev.pp[1], d3d_dev.pp[2], d3d_dev.pp[3], d3d_dev.pp[4], d3d_dev.pp[5], d3d_dev.pp[7], d3d_dev.pp[8], d3d_dev.pp[9],
+          d3d_dev.pp[11], d3d_dev.pp[12]);
+  d3d8_res_reset(d3d_dev.obj, d3d_dev.pp);
+  w32(ARG(6), d3d_dev.obj);
   RET(7, D3D_OK);
 }

@@ -77,6 +77,35 @@ static void post(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
   q_tail = next;
 }
 
+// ---- input from the host, as Windows messages and key state ---------------------------------------------
+static uint8_t vk_down[256];
+static int cursor_x = 512, cursor_y = 384;
+static uint32_t input_target(void) { return capture_wnd ? capture_wnd : focus_wnd ? focus_wnd : active_wnd; }
+void window_key(uint32_t vk, uint32_t scan, int down, uint32_t ch) { // ch: the character it types, or 0
+  if (vk > 255) return;
+  int repeat = down && vk_down[vk];
+  vk_down[vk] = (uint8_t)down;
+  uint32_t lp = 1 | (scan << 16) | (repeat ? 1u << 30 : 0) | (down ? 0 : 3u << 30);
+  post(input_target(), down ? 0x100 : 0x101, vk, lp); // WM_KEYDOWN, WM_KEYUP
+  if (down && ch) post(input_target(), 0x102, ch, lp); // WM_CHAR
+}
+static uint32_t mouse_keys(void) { return (vk_down[1] ? 1u : 0) | (vk_down[2] ? 2u : 0) | (vk_down[4] ? 0x10u : 0); }
+void window_mouse_move(int x, int y, int relative) {
+  if (relative) { x += cursor_x; y += cursor_y; }
+  cursor_x = x < 0 ? 0 : x; cursor_y = y < 0 ? 0 : y;
+  post(input_target(), 0x200, mouse_keys(), ((uint32_t)cursor_y << 16) | (uint32_t)cursor_x); // WM_MOUSEMOVE
+}
+void window_mouse_button(int button, int down) { // 0 left, 1 right, 2 middle
+  static const uint32_t vk[3] = {1, 2, 4}, msg[3] = {0x201, 0x204, 0x207};
+  if (button < 0 || button > 2) return;
+  vk_down[vk[button]] = (uint8_t)down;
+  post(input_target(), msg[button] + (down ? 0 : 1), mouse_keys(), ((uint32_t)cursor_y << 16) | (uint32_t)cursor_x);
+}
+static void u_GetKeyState(Cpu *c) { RET(1, ARG(0) < 256 && vk_down[ARG(0)] ? 0xFFFF8000u : 0); }
+static void u_GetAsyncKeyState(Cpu *c) { RET(1, ARG(0) < 256 && vk_down[ARG(0)] ? 0xFFFF8000u : 0); }
+static void u_GetCursorPos(Cpu *c) { w32(ARG(0), (uint32_t)cursor_x); w32(ARG(0) + 4, (uint32_t)cursor_y); RET(1, 1); }
+static void u_SetCursorPos(Cpu *c) { cursor_x = (int)ARG(0); cursor_y = (int)ARG(1); RET(2, 1); }
+
 // ---- classes ------------------------------------------------------------------------------------------
 static void u_RegisterClassA(Cpu *c) { // WNDCLASSA: style, proc, clsExtra, wndExtra, hInstance, icon, cursor, brush, menu name, class name
   uint32_t o = ARG(0), name = r32(o + 36);
@@ -376,6 +405,8 @@ static const struct { const char *name; HostFn fn; } fns[] = {
   {"user32.dll!GetClassInfoExA", u_GetClassInfoExA}, {"user32.dll!UnregisterClassA", u_UnregisterClassA}, {"user32.dll!GetClassNameA", u_GetClassNameA},
   {"user32.dll!GetClassLongA", u_GetClassLongA}, {"user32.dll!CreateWindowExA", u_CreateWindowExA}, {"user32.dll!DestroyWindow", u_DestroyWindow},
   {"user32.dll!ShowWindow", u_ShowWindow}, {"user32.dll!DefWindowProcA", u_DefWindowProcA}, {"user32.dll!CallWindowProcA", u_CallWindowProcA},
+  {"user32.dll!GetKeyState", u_GetKeyState}, {"user32.dll!GetAsyncKeyState", u_GetAsyncKeyState}, {"user32.dll!GetCursorPos", u_GetCursorPos},
+  {"user32.dll!SetCursorPos", u_SetCursorPos},
   {"user32.dll!SendMessageA", u_SendMessageA}, {"user32.dll!PostMessageA", u_PostMessageA}, {"user32.dll!PostQuitMessage", u_PostQuitMessage},
   {"user32.dll!PeekMessageA", u_PeekMessageA}, {"user32.dll!GetMessageA", u_GetMessageA}, {"user32.dll!DispatchMessageA", u_DispatchMessageA},
   {"user32.dll!GetWindowLongA", u_GetWindowLongA}, {"user32.dll!SetWindowLongA", u_SetWindowLongA}, {"user32.dll!SetPropA", u_SetPropA},

@@ -7,40 +7,32 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 
-enum { K_SURFACE = 1, K_VOLUME = 2, K_TEXTURE = 3, K_VOLTEX = 4, K_CUBE = 5, K_VB = 6, K_IB = 7 };
-typedef struct Res {
-  uint8_t kind, live;
-  uint32_t obj, refs, w, h, d, levels, format, usage, pool, fvf, size, pitch, lod, priority;
-  uint32_t mem;      // guest memory holding the content, allocated at the first lock
-  int parent;        // surface: the texture it is a level of, or -1
-  int *subs;         // texture: its surfaces, face * levels + level
-  uint32_t version;  // bumped at every unlock, so a back end knows when to upload again
-} Res;
-static Res *res;
-static int res_n;
+Res *d3d_res;
+int d3d_res_n;
+struct Bind d3d_st;
+Shader *d3d_vshaders, *d3d_pshaders;
+int d3d_vshader_n, d3d_pshader_n;
 static uint32_t device;
 static uint32_t vt_surface, vt_texture, vt_cube, vt_voltex, vt_vb, vt_ib;
+#define res d3d_res
+#define res_n d3d_res_n
+#define st d3d_st
+#define vshaders d3d_vshaders
+#define pshaders d3d_pshaders
+#define vshader_n d3d_vshader_n
+#define pshader_n d3d_pshader_n
 
-// What is bound for drawing.
-static struct {
-  int tex[8], vb[16], ib, rt, ds, backbuffer, depth;
-  uint32_t stride[16], base_index, vshader, pshader;
-  float vconst[256][4], pconst[16][4];
-  uint64_t draws, prims;
-} st;
-
-typedef struct Shader { int live; uint32_t *code, ncode, *decl, ndecl; } Shader;
-static Shader *vshaders, *pshaders;
-static int vshader_n, pshader_n;
+#define fmt_block d3d8_fmt_block
+#define fmt_bytes d3d8_fmt_bytes
 
 // ---- formats -------------------------------------------------------------------------------------------------
 #define FOURCC(a, b, c, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c) << 16) | ((uint32_t)(d) << 24))
-static uint32_t fmt_block(uint32_t f) { // bytes per 4x4 block for compressed formats, else 0
+uint32_t d3d8_fmt_block(uint32_t f) { // bytes per 4x4 block for compressed formats, else 0
   if (f == FOURCC('D', 'X', 'T', '1')) return 8;
   if (f == FOURCC('D', 'X', 'T', '2') || f == FOURCC('D', 'X', 'T', '3') || f == FOURCC('D', 'X', 'T', '4') || f == FOURCC('D', 'X', 'T', '5')) return 16;
   return 0;
 }
-static uint32_t fmt_bytes(uint32_t f) {
+uint32_t d3d8_fmt_bytes(uint32_t f) {
   switch (f) {
     case 21: case 22: case 62: case 63: case 64: case 71: case 75: case 77: case 79: return 4;
     case 20: return 3;
@@ -92,6 +84,7 @@ static void res_free(int i) {
   Res *r = &res[i];
   for (int k = 0; r->subs && k < (int)(r->levels * (r->kind == K_CUBE ? 6 : 1)); k++) res_free(r->subs[k]);
   free(r->subs);
+  gfx_resource_freed(i);
   if (r->mem) g_free(r->mem);
   g_free(r->obj);
   for (int k = 0; k < 8; k++) if (st.tex[k] == i) st.tex[k] = -1;
@@ -459,9 +452,27 @@ static void dv_GetPixelShaderConstant(Cpu *c) {
 }
 
 // ---- device: drawing (counted only, for now) ------------------------------------------------------------------
-static void count_draw(uint32_t prims) { st.draws++; st.prims += prims; }
-static void dv_DrawPrimitive(Cpu *c) { count_draw(ARG(3)); RET(4, D3D_OK); }            // (this, type, first vertex, primitives)
-static void dv_DrawIndexedPrimitive(Cpu *c) { count_draw(ARG(5)); RET(6, D3D_OK); }     // (this, type, min index, vertices, first index, primitives)
+static void count_draw(uint32_t prims) {
+  st.draws++; st.prims += prims;
+  static uint32_t seen[64][2]; static int nseen;
+  for (int i = 0; i < nseen; i++) if (seen[i][0] == st.vshader && seen[i][1] == st.pshader) return;
+  if (nseen < 64) { seen[nseen][0] = st.vshader; seen[nseen++][1] = st.pshader; }
+  fprintf(stderr, "draw kind: frame %u vertex shader/FVF %x pixel shader %x", d3d8_frame, st.vshader, st.pshader);
+  if ((st.vshader & 1) && vshaders[st.vshader >> 1].live) fprintf(stderr, " (decl %u tokens, code %u tokens)", vshaders[st.vshader >> 1].ndecl, vshaders[st.vshader >> 1].ncode);
+  fprintf(stderr, "\n");
+}
+static void dv_DrawPrimitive(Cpu *c) { // (this, type, first vertex, primitives)
+  DrawCall d = {DRAW_ARRAYS, ARG(1), ARG(3), ARG(2)};
+  count_draw(d.prims);
+  gfx_draw(&d);
+  RET(4, D3D_OK);
+}
+static void dv_DrawIndexedPrimitive(Cpu *c) { // (this, type, min index, vertices, first index, primitives)
+  DrawCall d = {DRAW_INDEXED, ARG(1), ARG(5), ARG(4), ARG(2), ARG(3)};
+  count_draw(d.prims);
+  gfx_draw(&d);
+  RET(6, D3D_OK);
+}
 // MP2_DUMP=<frame>: for that frame, write each DrawPrimitiveUP's texture and vertices under out/dump/ (a debugging aid
 // until real drawing exists; tools/compose.py puts the pieces together).
 static void dump_draw(uint32_t type, uint32_t prims, uint32_t data, uint32_t stride) {
@@ -490,11 +501,18 @@ static void dump_draw(uint32_t type, uint32_t prims, uint32_t data, uint32_t str
   n++;
 }
 static void dv_DrawPrimitiveUP(Cpu *c) { // (this, type, primitives, data, stride)
-  count_draw(ARG(2));
+  DrawCall d = {DRAW_UP, ARG(1), ARG(2), 0, 0, 0, ARG(3), ARG(4)};
+  count_draw(d.prims);
   dump_draw(ARG(1), ARG(2), ARG(3), ARG(4));
+  gfx_draw(&d);
   RET(5, D3D_OK);
 }
-static void dv_DrawIndexedPrimitiveUP(Cpu *c) { count_draw(ARG(4)); RET(9, D3D_OK); }   // (this, type, min, vertices, primitives, indices, index format, data, stride)
+static void dv_DrawIndexedPrimitiveUP(Cpu *c) { // (this, type, min index, vertices, primitives, indices, index format, data, stride)
+  DrawCall d = {DRAW_INDEXED_UP, ARG(1), ARG(4), 0, ARG(2), ARG(3), ARG(7), ARG(8), ARG(5), ARG(6)};
+  count_draw(d.prims);
+  gfx_draw(&d);
+  RET(9, D3D_OK);
+}
 
 // ---- setup ---------------------------------------------------------------------------------------------------
 static const char *const surface_methods[11] = {"QueryInterface", "AddRef", "Release", "GetDevice", "SetPrivateData", "GetPrivateData",

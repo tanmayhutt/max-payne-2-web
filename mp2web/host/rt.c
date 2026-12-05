@@ -105,6 +105,15 @@ static void watch_report(Cpu *c, uint32_t addr) {
 }
 void (*rt_yield)(void);
 void rt_call(Cpu *c, uint32_t addr) {
+  { // MP2_CALLS=<lo>-<hi> (hex): one line for every indirect or cross-module call into that address range
+    static uint32_t lo, hi, flo, fhi = 0xFFFFFFFFu; static int got; // MP2_CALLS_FROM=<lo>-<hi>: only callers in that range
+    if (!got) { got = 1; const char *e = getenv("MP2_CALLS"); if (e) sscanf(e, "%x-%x", &lo, &hi); e = getenv("MP2_CALLS_FROM"); if (e) sscanf(e, "%x-%x", &flo, &fhi); }
+    if (hi && addr >= lo && addr < hi && r32(c->esp) >= flo && r32(c->esp) < fhi) {
+      fprintf(stderr, "CALL %08x from %08x ecx=%08x edx=%08x args %x %x |", addr, r32(c->esp), c->ecx, c->edx, r32(c->esp + 4), r32(c->esp + 8));
+      if (c->ecx >= 0x10000 && c->ecx < 0xF0000000u) for (int i = 0; i < 16; i++) fprintf(stderr, " %08x", r32(c->ecx + 4 * i));
+      fprintf(stderr, "\n");
+    }
+  }
   if ((watch_ret && r32(c->esp) == watch_ret) || (watch_target && addr == watch_target)) watch_report(c, addr);
   if (addr >= HOST_BASE) {
     static unsigned calls;

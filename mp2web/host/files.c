@@ -544,7 +544,7 @@ static void reg_load(void) {
   // What the game's settings launcher stores when Play is pressed. With these present, -nodialog starts the game directly.
   const char *vs = "HKCU\\software\\Remedy Entertainment\\Max Payne 2\\Video Settings";
   reg_default_str(vs, "Driver", ADAPTER_NAME);
-  reg_default_int(vs, "CPU Driver", 0);
+  reg_default_int(vs, "CPU Driver", 1);      // the Direct3D driver (0 is the software reference, which cannot load level meshes)
   reg_default_int(vs, "HW Acceleration Level", 4); // the driver's id for "D3D HAL HW T&L"
   reg_default_int(vs, "Display Width", 1024);
   reg_default_int(vs, "Display Height", 768);
