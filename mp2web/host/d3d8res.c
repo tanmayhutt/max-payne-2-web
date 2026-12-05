@@ -347,6 +347,14 @@ static void dv_CopyRects(Cpu *c) { // (this, source, rects, count, destination, 
   if (dst->parent >= 0) res[dst->parent].version++;
   RET(6, D3D_OK);
 }
+static void dv_GetFrontBuffer(Cpu *c) { // (this, destination): a copy of the screen, A8R8G8B8 (for save thumbnails)
+  Res *dst = res_at(c, ARG(1), "GetFrontBuffer destination");
+  if (dst->format != 21) RET(2, D3DERR_INVALIDCALL);
+  gfx_read_front(MEM + res_mem(dst), dst->w, dst->h, dst->pitch);
+  dst->version++;
+  if (dst->parent >= 0) res[dst->parent].version++;
+  RET(2, D3D_OK);
+}
 static void dv_UpdateTexture(Cpu *c) { // (this, source, destination): copy matching levels
   Res *src = res_at(c, ARG(1), "UpdateTexture source"), *dst = res_at(c, ARG(2), "UpdateTexture destination");
   if (!src->subs || !dst->subs || src->kind != dst->kind || src->format != dst->format) RET(3, D3DERR_INVALIDCALL);
@@ -532,7 +540,7 @@ static const char *const buffer_methods[14] = {"QueryInterface", "AddRef", "Rele
 void d3d8_res_methods(HostFn *impl) {
   impl[16] = dv_GetBackBuffer; impl[20] = dv_CreateTexture; impl[21] = dv_CreateVolumeTexture; impl[22] = dv_CreateCubeTexture;
   impl[23] = dv_CreateVertexBuffer; impl[24] = dv_CreateIndexBuffer; impl[25] = dv_CreateRenderTarget;
-  impl[26] = dv_CreateDepthStencilSurface; impl[27] = dv_CreateImageSurface; impl[28] = dv_CopyRects; impl[29] = dv_UpdateTexture;
+  impl[26] = dv_CreateDepthStencilSurface; impl[27] = dv_CreateImageSurface; impl[28] = dv_CopyRects; impl[29] = dv_UpdateTexture; impl[30] = dv_GetFrontBuffer;
   impl[31] = dv_SetRenderTarget; impl[32] = dv_GetRenderTarget; impl[33] = dv_GetDepthStencilSurface;
   impl[60] = dv_GetTexture; impl[61] = dv_SetTexture;
   impl[70] = dv_DrawPrimitive; impl[71] = dv_DrawIndexedPrimitive; impl[72] = dv_DrawPrimitiveUP; impl[73] = dv_DrawIndexedPrimitiveUP;

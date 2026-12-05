@@ -17,10 +17,11 @@ void gfxm_draw(const DrawCall *d);
 void gfxm_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t colour, float z, uint32_t stencil);
 void gfxm_present(void);
 void gfxm_resource_freed(int index);
+void gfxm_read_front(uint8_t *dst, uint32_t w, uint32_t h, uint32_t pitch);
 int game_main(int argc, char **argv);
 
-enum { J_DRAW = 1, J_CLEAR, J_PRESENT, J_FREED };
-static struct { int kind, index; const DrawCall *d; uint32_t a[5]; float z; } job;
+enum { J_DRAW = 1, J_CLEAR, J_PRESENT, J_FREED, J_READ };
+static struct { int kind, index; const DrawCall *d; uint32_t a[5]; float z; uint8_t *p; } job;
 static _Atomic uint32_t job_state; // 0 none, 1 posted, 2 done
 
 static void post(int kind) {
@@ -37,6 +38,7 @@ void gfx_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t colour, 
 }
 void gfx_present(void) { post(J_PRESENT); }
 void gfx_resource_freed(int index) { job.index = index; post(J_FREED); }
+void gfx_read_front(uint8_t *dst, uint32_t w, uint32_t h, uint32_t pitch) { job.p = dst; job.a[0] = w; job.a[1] = h; job.a[2] = pitch; post(J_READ); }
 
 // Main thread: run the jobs of one frame, then return so the browser can show it and deliver input.
 static void tick(void) {
@@ -47,6 +49,7 @@ static void tick(void) {
       if (kind == J_DRAW) gfxm_draw(job.d);
       else if (kind == J_CLEAR) gfxm_clear(job.a[0], job.a[1], job.a[2], job.a[3], job.z, job.a[4]);
       else if (kind == J_PRESENT) gfxm_present();
+      else if (kind == J_READ) gfxm_read_front(job.p, job.a[0], job.a[1], job.a[2]);
       else gfxm_resource_freed(job.index);
       atomic_store(&job_state, 2);
       emscripten_atomic_notify(&job_state, 1);

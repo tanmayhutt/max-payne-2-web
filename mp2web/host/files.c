@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <fcntl.h>
 #include <unistd.h>
 #ifdef __EMSCRIPTEN__
 #include <emscripten.h>
@@ -217,10 +218,98 @@ static int remote_stat(FILE *f, struct stat *st) { // 1 if f is a file read from
   return 0;
 }
 #endif
+// ---- files the game opens again and again ---------------------------------------------------------------------
+// The game reopens some files thousands of times: the save on the main menu, the archive for each asset. Opening a
+// file in browser storage is a slow call, so a file opened for reading stays open, and each handle on it reads it
+// with its own position. Lookups of paths are remembered too. Any change to the files forgets what it touches.
+typedef struct Shared { char path[1100]; int fd, refs, stale; struct stat st; } Shared;
+typedef struct SFile { FILE *f; Shared *s; uint64_t pos; } SFile;
+static Shared shared[32];
+static SFile sfiles[MAXF];
+static int shared_next;
+static void shared_drop(Shared *s) { close(s->fd); s->fd = -1; s->path[0] = 0; s->stale = 0; s->refs = 0; }
+static void shared_size(Shared *s, struct stat *st) { // a file written since it was opened: ask again
+  *st = s->st;
+  if (s->stale) fstat(s->fd, st);
+}
+static ssize_t sf_read(void *cookie, char *buf, size_t n) {
+  SFile *sf = cookie;
+  ssize_t got = pread(sf->s->fd, buf, n, (off_t)sf->pos);
+  if (got > 0) sf->pos += (uint64_t)got;
+  return got < 0 ? -1 : got;
+}
+static int sf_seek(void *cookie, off_t *off, int whence) {
+  SFile *sf = cookie;
+  struct stat st;
+  if (whence == SEEK_END) shared_size(sf->s, &st);
+  int64_t to = whence == SEEK_SET ? *off : whence == SEEK_CUR ? (int64_t)sf->pos + *off : (int64_t)st.st_size + *off;
+  if (to < 0) return -1;
+  sf->pos = (uint64_t)to;
+  *off = (off_t)to;
+  return 0;
+}
+static int sf_close(void *cookie) {
+  SFile *sf = cookie;
+  Shared *s = sf->s;
+  sf->f = 0; sf->s = 0;
+  if (--s->refs <= 0 && s->stale) shared_drop(s);
+  return 0;
+}
+#ifdef __APPLE__
+static int sf_read_a(void *c, char *b, int n) { return (int)sf_read(c, b, (size_t)n); }
+static fpos_t sf_seek_a(void *c, fpos_t o, int w) { off_t x = (off_t)o; return sf_seek(c, &x, w) ? -1 : (fpos_t)x; }
+#endif
+static FILE *shared_open(const char *path) {
+  Shared *s = 0;
+  for (int i = 0; i < 32 && !s; i++) if (shared[i].path[0] && !shared[i].stale && !strcmp(shared[i].path, path)) s = &shared[i];
+  if (!s) {
+    for (int k = 0; k < 32 && !s; k++) { // a free slot, else the next one no handle uses
+      Shared *t = &shared[(shared_next + k) % 32];
+      if (!t->path[0] || !t->refs) { s = t; shared_next = (shared_next + k + 1) % 32; }
+    }
+    if (!s) return fopen(path, "rb");
+    if (s->path[0]) shared_drop(s);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return 0;
+    if (fstat(fd, &s->st)) { close(fd); return 0; }
+    snprintf(s->path, sizeof s->path, "%s", path);
+    s->fd = fd; s->refs = 0; s->stale = 0;
+  }
+  for (int i = 0; i < MAXF; i++)
+    if (!sfiles[i].s) {
+      FILE *f;
+#ifdef __APPLE__
+      f = funopen(&sfiles[i], sf_read_a, 0, sf_seek_a, sf_close);
+#else
+      cookie_io_functions_t io = {sf_read, 0, sf_seek, sf_close};
+      f = fopencookie(&sfiles[i], "rb", io);
+#endif
+      if (!f) return 0;
+      sfiles[i].f = f; sfiles[i].s = s; sfiles[i].pos = 0;
+      s->refs++;
+      return f;
+    }
+  return fopen(path, "rb");
+}
+static int shared_stat(FILE *f, struct stat *st) {
+  for (int i = 0; i < MAXF; i++) if (sfiles[i].s && sfiles[i].f == f) { shared_size(sfiles[i].s, st); return 1; }
+  return 0;
+}
+static void shared_written(const char *path) { // path 0: every file
+  for (int i = 0; i < 32; i++)
+    if (shared[i].path[0] && (!path || !strcmp(shared[i].path, path))) {
+      if (shared[i].refs) shared[i].stale = 1;
+      else shared_drop(&shared[i]);
+    }
+}
+static unsigned known_gen = 1;
+static void fs_changed(const char *path) { known_gen++; shared_written(path); }
+
 static int handle_stat(FILE *f, struct stat *st) {
 #ifdef __EMSCRIPTEN__
   if (remote_stat(f, st)) return 0;
 #endif
+  if (shared_stat(f, st)) return 0;
   return fstat(fileno(f), st);
 }
 
@@ -243,16 +332,39 @@ static void host_paths(const char *guest, char *user, char *game, size_t cap) {
 #endif
 }
 // The existing file or folder a guest path names, or 0.
+typedef struct Known { unsigned gen; int found; char key[1100], path[1100]; struct stat st; } Known;
+static Known known[256];
+static int existing_remote; // the last host_existing answer is a file still on the server
 static const char *host_existing(const char *guest, char *buf, size_t cap, struct stat *st) {
   char user[1100], game[1100];
   host_paths(guest, user, game, sizeof user);
-  if (!stat(user, st)) { snprintf(buf, cap, "%s", user); return buf; }
+  existing_remote = 0;
+  unsigned h = 5381;
+  for (const char *q = user; *q; q++) h = h * 33 + (unsigned char)*q;
+  Known *k = &known[h % 256];
+  if (k->gen == known_gen && !strcmp(k->key, user)) {
+    if (!k->found) return 0;
+    *st = k->st; snprintf(buf, cap, "%s", k->path); return buf;
+  }
+  const char *at = 0;
+  if (!stat(user, st)) at = user;
 #ifdef __EMSCRIPTEN__
-  Remote *r = game[0] && remote_pending(game) ? remote_find(game) : 0; // not whole in the browser yet: read from the server
-  if (r) { memset(st, 0, sizeof *st); st->st_mode = S_IFREG | 0444; st->st_size = (off_t)r->size; st->st_mtime = 1066000000; snprintf(buf, cap, "%s", game); return buf; }
+  Remote *r = !at && game[0] && remote_pending(game) ? remote_find(game) : 0; // not whole in the browser yet: read from the server
+  if (r) { // not remembered: the stored copy is used once the page has saved it
+    memset(st, 0, sizeof *st); st->st_mode = S_IFREG | 0444; st->st_size = (off_t)r->size; st->st_mtime = 1066000000;
+    existing_remote = 1;
+    snprintf(buf, cap, "%s", game);
+    return buf;
+  }
 #endif
-  if (game[0] && !stat(game, st)) { snprintf(buf, cap, "%s", game); return buf; }
-  return 0;
+  if (!at && game[0] && !stat(game, st)) at = game;
+  k->gen = known_gen; k->found = at != 0;
+  snprintf(k->key, sizeof k->key, "%s", user);
+  if (!at) return 0;
+  snprintf(k->path, sizeof k->path, "%s", at);
+  k->st = *st;
+  snprintf(buf, cap, "%s", at);
+  return buf;
 }
 static void mkdirs_for(const char *path) {
   char tmp[1100];
@@ -264,6 +376,13 @@ static uint64_t filetime(time_t t) { return ((uint64_t)t + 11644473600ull) * 100
 
 // ---- open files -------------------------------------------------------------------------------------
 static FILE *files[MAXF];
+static char *wpaths[MAXF]; // where a handle open for writing writes
+static void handle_wrote(uint32_t h) { // a write changes the file's size: forget what was known of it
+  uint32_t i = (h - HFILE0) / 4;
+  if (h < HFILE0 || i >= MAXF || !wpaths[i]) return;
+  for (int k = 0; k < 256; k++) if (known[k].gen == known_gen && (!strcmp(known[k].key, wpaths[i]) || !strcmp(known[k].path, wpaths[i]))) known[k].gen = 0;
+  shared_written(wpaths[i]);
+}
 static FILE *file_of(uint32_t h) {
   uint32_t i = (h - HFILE0) / 4;
   return (h >= HFILE0 && i < MAXF) ? files[i] : 0;
@@ -278,17 +397,24 @@ static void k_CreateFileA(Cpu *c) { // (name, access, share, security, dispositi
   const char *have = host_existing(name, ex, sizeof ex, &st);
   int writes = (access & 0x40000000u) != 0 || disp == 1 || disp == 2 || disp == 5;
   FILE *f = 0;
+  if (getenv("MP2_FILELOG")) {
+    fprintf(stderr, "file: open \"%s\" access %x disp %u from", name, access, disp);
+    fprintf(stderr, " %x |", r32(c->esp));
+    for (uint32_t bp = c->ebp, n = 0; bp > c->esp && bp - c->esp < 0x100000 && n < 14; bp = r32(bp), n++) fprintf(stderr, " %x", r32(bp + 4));
+    fprintf(stderr, "\n");
+  }
   if (have && S_ISDIR(st.st_mode)) { last_error = 5; RET(7, INVALID); }
   if (!writes) {
     if (!have || disp != 3) { if (rt_trace) fprintf(stderr, "  open \"%s\": not found\n", name); last_error = 2; RET(7, INVALID); }
 #ifdef __EMSCRIPTEN__
-    f = remote_pending(have) ? remote_open(have) : fopen(have, "rb");
+    f = existing_remote ? remote_open(have) : shared_open(have);
 #else
-    f = fopen(have, "rb");
+    f = shared_open(have);
 #endif
   } else {
     if (disp == 1 && have) { last_error = 80; RET(7, INVALID); }
     if ((disp == 3 || disp == 5) && !have) { last_error = 2; RET(7, INVALID); }
+    fs_changed(user);
     mkdirs_for(user);
     if (have && strcmp(have, user) && (disp == 3 || disp == 4)) { // first write to a game file: work on a private copy
       FILE *src = fopen(have, "rb"), *dst = fopen(user, "wb");
@@ -306,6 +432,7 @@ static void k_CreateFileA(Cpu *c) { // (name, access, share, security, dispositi
   for (uint32_t i = 0; i < MAXF; i++)
     if (!files[i]) {
       files[i] = f;
+      free(wpaths[i]); wpaths[i] = writes ? strdup(user) : 0;
       if (rt_trace) fprintf(stderr, "  open \"%s\" %s -> %x\n", name, writes ? "rw" : "r", HFILE0 + 4 * i);
       last_error = 0;
       RET(7, HFILE0 + 4 * i);
@@ -329,6 +456,7 @@ static void k_WriteFile(Cpu *c) {
     RET(5, 1);
   }
   size_t n = fwrite(P(ARG(1)), 1, ARG(2), f);
+  handle_wrote(ARG(0));
   if (ARG(3)) w32(ARG(3), (uint32_t)n);
   RET(5, 1);
 }
@@ -359,7 +487,7 @@ static void k_GetFileSize(Cpu *c) {
 }
 static void k_SetEndOfFile(Cpu *c) {
   FILE *f = file_of(ARG(0));
-  if (f) { fflush(f); if (ftruncate(fileno(f), ftello(f))) {} }
+  if (f) { fflush(f); if (ftruncate(fileno(f), ftello(f))) {} handle_wrote(ARG(0)); }
   RET(1, f != 0);
 }
 static void k_FlushFileBuffers(Cpu *c) { FILE *f = file_of(ARG(0)); if (f) fflush(f); RET(1, 1); }
@@ -501,7 +629,7 @@ static void k_FindClose(Cpu *c) {
 static void k_CloseHandle(Cpu *c) {
   uint32_t h = ARG(0), i = (h - HFILE0) / 4;
   if (threads_close_handle(h)) RET(1, 1);
-  if (h >= HFILE0 && i < MAXF && files[i]) { fclose(files[i]); files[i] = 0; }
+  if (h >= HFILE0 && i < MAXF && files[i]) { fclose(files[i]); files[i] = 0; free(wpaths[i]); wpaths[i] = 0; }
   i = (h - HMAP0) / 4;
   if (h >= HMAP0 && i < 64) map_file[i] = 0;
   RET(1, 1);
@@ -535,17 +663,20 @@ static void k_CreateDirectoryA(Cpu *c) {
   if (host_existing(P(ARG(0)), ex, sizeof ex, &st)) { last_error = 183; RET(2, 0); }
   host_paths(P(ARG(0)), user, game, sizeof user);
   mkdirs_for(user);
+  fs_changed(0);
   RET(2, mkdir(user, 0755) == 0);
 }
 static void k_DeleteFileA(Cpu *c) { // only what the game itself wrote can be deleted
   char user[1100], game[1100];
   host_paths(P(ARG(0)), user, game, sizeof user);
+  fs_changed(0);
   if (unlink(user)) { last_error = 2; RET(1, 0); }
   RET(1, 1);
 }
 static void k_RemoveDirectoryA(Cpu *c) {
   char user[1100], game[1100];
   host_paths(P(ARG(0)), user, game, sizeof user);
+  fs_changed(0);
   RET(1, rmdir(user) == 0);
 }
 static void k_MoveFileA(Cpu *c) {
@@ -553,6 +684,7 @@ static void k_MoveFileA(Cpu *c) {
   host_paths(P(ARG(0)), u1, game, sizeof u1);
   host_paths(P(ARG(1)), u2, game, sizeof u2);
   mkdirs_for(u2);
+  fs_changed(0);
   RET(2, rename(u1, u2) == 0);
 }
 static void k_CopyFileA(Cpu *c) { // (from, to, fail if exists)
@@ -561,6 +693,7 @@ static void k_CopyFileA(Cpu *c) { // (from, to, fail if exists)
   if (!host_existing(P(ARG(0)), ex, sizeof ex, &st)) { last_error = 2; RET(3, 0); }
   host_paths(P(ARG(1)), user, game, sizeof user);
   mkdirs_for(user);
+  fs_changed(0);
   FILE *src = fopen(ex, "rb"), *dst = fopen(user, "wb");
   size_t n;
   while (src && dst && (n = fread(buf, 1, sizeof buf, src)) > 0) fwrite(buf, 1, n, dst);

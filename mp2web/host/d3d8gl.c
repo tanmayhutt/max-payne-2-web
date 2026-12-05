@@ -9,6 +9,7 @@
 #define gfx_clear gfxm_clear
 #define gfx_present gfxm_present
 #define gfx_resource_freed gfxm_resource_freed
+#define gfx_read_front gfxm_read_front
 #endif
 #include "win32.h"
 #include "d3d8.h"
@@ -36,6 +37,7 @@ static SDL_Window *window;
 static int off;                 // MP2_HEADLESS=1: no window, nothing drawn
 static int tw, th;              // size of the off-screen target (the back buffer)
 static GLuint fbo, fbo_colour, fbo_depth, vao, stream_vbo, stream_ibo;
+static GLuint front_fbo, front_colour; // the picture last presented, for GetFrontBuffer
 typedef struct GLRes { GLuint id; uint32_t version; int valid, tag; } GLRes; // tag: 1 texture, 3 buffer, 4 renderbuffer
 static GLRes *glres;
 static int glres_n;
@@ -87,6 +89,16 @@ static int init(void) {
   glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, tw, th);
   glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, fbo_depth);
   if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE) fprintf(stderr, "gfx: off-screen target incomplete\n");
+  glGenFramebuffers(1, &front_fbo);
+  glBindFramebuffer(GL_FRAMEBUFFER, front_fbo);
+  glGenTextures(1, &front_colour);
+  glBindTexture(GL_TEXTURE_2D, front_colour);
+  glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, tw, th, 0, GL_RGBA, GL_UNSIGNED_BYTE, 0);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+  glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, front_colour, 0);
+  glClearColor(0, 0, 0, 1);
+  glClear(GL_COLOR_BUFFER_BIT);
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
   glClearColor(0, 0, 0, 1);
   glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
   glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
@@ -267,6 +279,24 @@ static void scripted_input(uint32_t frame) {
   }
 }
 
+// GetFrontBuffer: the picture last presented, as A8R8G8B8 rows (bytes B, G, R, A), scaled to w x h.
+void gfx_read_front(uint8_t *dst, uint32_t w, uint32_t h, uint32_t pitch) {
+  if (!init() || !w || !h) return;
+  uint8_t *rgba = malloc((size_t)tw * th * 4);
+  glBindFramebuffer(GL_FRAMEBUFFER, front_fbo);
+  glReadPixels(0, 0, tw, th, GL_RGBA, GL_UNSIGNED_BYTE, rgba); // row 0 is the top of the picture
+  glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+  for (uint32_t y = 0; y < h; y++) {
+    const uint8_t *row = rgba + (size_t)((uint64_t)y * (uint32_t)th / h) * tw * 4;
+    uint8_t *o = dst + (size_t)y * pitch;
+    for (uint32_t x = 0; x < w; x++) {
+      const uint8_t *p = row + (size_t)((uint64_t)x * (uint32_t)tw / w) * 4;
+      o[4 * x] = p[2]; o[4 * x + 1] = p[1]; o[4 * x + 2] = p[0]; o[4 * x + 3] = 0xFF;
+    }
+  }
+  free(rgba);
+}
+
 void gfx_present(void) {
   pointer_x = last_x; pointer_y = last_y; last_x = last_y = -1;
   scripted_input(d3d8_frame);
@@ -274,6 +304,9 @@ void gfx_present(void) {
   if (want_shot(d3d8_frame)) screenshot(d3d8_frame);
   { int secs = want_shot_secs(); if (secs >= 0) screenshot(1000000000u + (uint32_t)secs); }
   glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+  glDisable(GL_SCISSOR_TEST);
+  glBindFramebuffer(GL_DRAW_FRAMEBUFFER, front_fbo); // keep what is shown, for GetFrontBuffer
+  glBlitFramebuffer(0, 0, tw, th, 0, 0, tw, th, GL_COLOR_BUFFER_BIT, GL_NEAREST);
   glBindFramebuffer(GL_DRAW_FRAMEBUFFER, 0);
   int ww, wh;
   SDL_GetWindowSizeInPixels(window, &ww, &wh);

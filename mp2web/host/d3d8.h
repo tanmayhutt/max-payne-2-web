@@ -60,6 +60,7 @@ void gfx_draw(const DrawCall *d);
 void gfx_clear(uint32_t count, uint32_t rects, uint32_t flags, uint32_t colour, float z, uint32_t stencil);
 void gfx_present(void);
 void gfx_resource_freed(int index);   // a resource index is about to be reused
+void gfx_read_front(uint8_t *dst, uint32_t w, uint32_t h, uint32_t pitch); // last presented picture, A8R8G8B8
 uint32_t d3d8_fmt_block(uint32_t format); // bytes per 4x4 block for compressed formats, else 0
 uint32_t d3d8_fmt_bytes(uint32_t format); // bytes per pixel otherwise
 extern uint32_t d3d8_frame; // frames presented so far
