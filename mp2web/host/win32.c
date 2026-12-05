@@ -569,8 +569,6 @@ static const struct { const char *name; int nargs; uint32_t ret; } stubs[] = {
   {"user32.dll!FindWindowA", 2, 0},
   {"user32.dll!LoadAcceleratorsA", 2, 0x00AC0001},
   {"user32.dll!TranslateAcceleratorA", 3, 0},
-  {"ole32.dll!CoCreateInstance", 5, 0x80040154},
-  {"dsound.dll!#2", 2, 0},
   {"kernel32.dll!IsProcessorFeaturePresent", 1, 0},
   {"kernel32.dll!HeapDestroy", 1, 1}, {"kernel32.dll!HeapValidate", 3, 1}, {"kernel32.dll!VirtualFree", 3, 1},
   {"kernel32.dll!GlobalUnlock", 1, 1}, {"kernel32.dll!FreeLibrary", 1, 1}, {"kernel32.dll!DisableThreadLibraryCalls", 1, 1},
@@ -602,7 +600,7 @@ void win32_init(void) {
   for (unsigned i = 0; i < sizeof fns / sizeof *fns; i++) rt_host_register(fns[i].name, fns[i].fn);
   files_init();
   d3d8_init();
-  window_init(); dinput_init();
+  window_init(); dinput_init(); dsound_init();
   // -nodialog is the game's own switch for skipping its settings launcher. MP2_ARGS replaces the switches.
   char cl[600];
   const char *args = getenv("MP2_ARGS");

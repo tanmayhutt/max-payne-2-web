@@ -282,9 +282,9 @@ static void *thread_main(void *arg) {
   Thread *t = arg;
   cur = t;
   baton_take();
-  if (rt_trace) fprintf(stderr, "thread %u starts at %08x(%x)\n", t->id, t->start, t->param);
+  if (rt_trace || getenv("MP2_THREADLOG")) fprintf(stderr, "thread %u starts at %08x(%x)\n", t->id, t->start, t->param);
   uint32_t code = rt_guest_call(t->c, t->start, 1, &t->param);
-  if (rt_trace) fprintf(stderr, "thread %u returned %x\n", t->id, code);
+  if (rt_trace || getenv("MP2_THREADLOG")) fprintf(stderr, "thread %u returned %x\n", t->id, code);
   thread_end(t, code);
   return 0;
 }

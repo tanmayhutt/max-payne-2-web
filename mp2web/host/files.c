@@ -496,7 +496,7 @@ static RegVal *reg_find(const char *key, const char *name) {
 static void a_RegQueryValueExA(Cpu *c) { // (key, name, reserved, &type, data, &size)
   const char *k = key_name(ARG(0));
   RegVal *v = k ? reg_find(k, ARG(1) ? P(ARG(1)) : "") : 0;
-  if (!v) { if (rt_trace) fprintf(stderr, "  registry value not present: %s \"%s\"\n", k ? k : "?", ARG(1) ? P(ARG(1)) : ""); RET(6, 2); }
+  if (!v) { if (rt_trace || getenv("MP2_REGLOG")) fprintf(stderr, "  registry value not present: %s \"%s\"\n", k ? k : "?", ARG(1) ? P(ARG(1)) : ""); RET(6, 2); }
   if (ARG(3)) w32(ARG(3), v->type);
   uint32_t cap = ARG(5) ? r32(ARG(5)) : 0;
   if (ARG(5)) w32(ARG(5), v->size);
@@ -557,6 +557,10 @@ static void reg_load(void) {
   reg_default_int(vs, "Display Width", 1024);
   reg_default_int(vs, "Display Height", 768);
   reg_default_int(vs, "Display Bits Per Pixel", 32);
+  // What the launcher's options page would save. Without "Sounds" the game stays silent.
+  static const char adv[] = "HKCU\\software\\Remedy Entertainment\\Max Payne 2\\Advanced Settings";
+  reg_default_int(adv, "Sounds", 1);
+  reg_default_int(adv, "SoundChannels", 2); // 0 low, 1 medium, 2 high; anything else means no channels
 }
 static void a_RegSetValueExA(Cpu *c) { // (key, name, reserved, type, data, size)
   const char *k = key_name(ARG(0));

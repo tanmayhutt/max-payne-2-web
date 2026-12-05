@@ -69,6 +69,7 @@ static int init(void) {
   window = SDL_CreateWindow("Max Payne 2", tw, th, SDL_WINDOW_OPENGL);
   if (!window || !SDL_GL_CreateContext(window)) { fprintf(stderr, "gfx: no window or OpenGL context: %s\n", SDL_GetError()); off = 1; return 0; }
   SDL_GL_SetSwapInterval(0);
+  snd_start();
   fprintf(stderr, "gfx: %s, %dx%d\n", (const char *)glGetString(GL_RENDERER), tw, th);
   glGenVertexArrays(1, &vao);
   glBindVertexArray(vao);

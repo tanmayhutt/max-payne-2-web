@@ -129,7 +129,8 @@ void rt_call(Cpu *c, uint32_t addr) {
     }
     if (id < host_import_count && host_fns[id]) {
       rt_host_id = id;
-      if (rt_trace) fprintf(stderr, "%s(%x, %x, %x, %x) from %08x\n", host_import_names[id], r32(c->esp + 4), r32(c->esp + 8), r32(c->esp + 12), r32(c->esp + 16), r32(c->esp));
+      static int tid = -1; if (tid < 0) tid = getenv("MP2_TRACE_THREAD") ? atoi(getenv("MP2_TRACE_THREAD")) : 0; // one thread's Windows calls only
+      if (rt_trace || (tid && r32(c->fs_base + 0x24) == (uint32_t)tid)) fprintf(stderr, "%s(%x, %x, %x, %x) from %08x\n", host_import_names[id], r32(c->esp + 4), r32(c->esp + 8), r32(c->esp + 12), r32(c->esp + 16), r32(c->esp));
       host_fns[id](c);
       if (rt_trace) fprintf(stderr, "  = %x\n", c->eax);
       return;

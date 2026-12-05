@@ -39,7 +39,7 @@ if failed:
 lst = os.path.join(obj, 'objects.txt')
 open(lst, 'w').write('\n'.join(f'"{os.path.join(obj, n + ".o")}"' for n in names) + '\n')
 host = [os.path.join(here, 'host', f) for f in ('rt.c', 'main.c', 'web.c', 'win32.c', 'files.c', 'd3d8.c', 'd3d8dev.c',
-                                                 'd3d8res.c', 'window.c', 'threads.c', 'dinput.c', 'd3d8gl.c')]
+                                                 'd3d8res.c', 'window.c', 'threads.c', 'dinput.c', 'dsound.c', 'd3d8gl.c')]
 link = ['emcc', *cflags, '-O1', *host, '@' + lst, '-o', os.path.join(web, 'mp2.js'),
         '--use-port=sdl3', '-sMIN_WEBGL_VERSION=2', '-sMAX_WEBGL_VERSION=2',
         # The guest owns addresses below 0xC0000000. The host's data, stack and heap sit in the last gigabyte.

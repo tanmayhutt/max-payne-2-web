@@ -62,8 +62,10 @@ Rebuild what changed and run the native build of the game (first build takes abo
 - MMX is translated and tested (`tests/t_mmx.c`). Only the Bink library is told the CPU has it.
 - Drawing works in the native build (`host/d3d8gl.c`, SDL3 and OpenGL kept to the WebGL 2 subset): intro, menu,
   New Game and the first level show correctly. Mouse and keyboard reach the game through DirectInput.
-- Not done yet: sound (the game is told there is no sound device), keyboard in menus, clip planes, vertex
-  blending, C++ exceptions, WebAssembly build.
+- Sound works (`host/dsound.c`): DirectSound buffers, 3D positions and a mixer that plays through SDL audio.
+  `MP2_SNDLOG=1` logs every sound call and the output level, `MP2_SNDDUMP=<file>` records the mixed output.
+- Not done yet: sound in videos (Bink), EAX effects, keyboard in menus, clip planes, vertex blending,
+  C++ exceptions.
 
 Commands: `./build.sh` compiles, `./run.sh` compiles and runs (the game runs until stopped).
 
@@ -78,7 +80,8 @@ The page copies the game folder once into the browser's private storage (OPFS `g
 pick or from the local server. Saves and settings go to OPFS `save/`. The server listens on this computer only.
 `?autostart=1` starts at once, `?nolock=1` leaves the mouse free, and any `MP2_*` debugging variable can be given
 as a URL parameter. Checked in a Chromium browser: intro video, menu, New Game, comic panels and the first level
-run, and the keyboard moves Max. Sound is still missing.
+run, the keyboard moves Max, quick save writes the game's own save file to OPFS, and sound plays (menu music
+and in-game sound; the intro video is still silent).
 
 How it fits a browser: guest addresses are the page's own memory addresses (the host's data sits above
 0xC0000000). The game runs on its own thread. Drawing and input run on the page's main thread, and `host/web.c`

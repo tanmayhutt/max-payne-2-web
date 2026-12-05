@@ -15,6 +15,8 @@ int win32_start_module(Cpu *c, const ModEnt *m); // entry points of its imports,
 void d3d8_init(void);
 void window_init(void);
 void dinput_init(void);
+void dsound_init(void);
+void snd_start(void); // start the sound output; called on the thread that owns SDL
 void window_key(uint32_t vk, uint32_t scan, int down, uint32_t ch); // input from the host, as Windows messages
 void window_mouse_move(int x, int y, int relative);
 void window_mouse_button(int button, int down);
