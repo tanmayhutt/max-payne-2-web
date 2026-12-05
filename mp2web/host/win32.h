@@ -1,0 +1,30 @@
+#ifndef WIN32_H
+#define WIN32_H
+#include "rt.h"
+
+// stdcall helpers for host functions: arguments on the guest stack, the callee pops them.
+#define ARG(i) r32(c->esp + 4 + 4 * (i))
+#define RET(n, v) do { c->eax = (uint32_t)(v); c->esp += 4 + 4 * (n); return; } while (0)
+#define P(a) ((char *)MEM + (a))
+extern uint32_t last_error;
+#define ADAPTER_NAME "Browser WebGPU" // the display adapter the game sees; also its name for the video platform
+
+void win32_init(void);
+void files_init(void);
+int win32_start_module(Cpu *c, const ModEnt *m); // entry points of its imports, then its own; once
+void d3d8_init(void);
+void window_init(void);
+void dinput_init(void);
+void threads_init(Cpu *main_cpu);       // last: the caller becomes the game's main thread
+int threads_close_handle(uint32_t h);   // 1 if the handle was an event, mutex, semaphore or thread
+// A COM object in guest memory whose methods are host functions: `impl[i]` or, where that is 0, a trap that names the method.
+uint32_t com_vtable(const char *iface, const char *const *methods, const HostFn *impl, int n);
+uint32_t com_new(uint32_t vtable, uint32_t extra_bytes);
+uint32_t com_object(const char *iface, const char *const *methods, const HostFn *impl, int n, uint32_t extra_bytes);
+uint32_t g_alloc(uint32_t n, int zero);
+void g_free(uint32_t p);
+uint32_t g_size(uint32_t p);
+uint32_t g_realloc(uint32_t p, uint32_t n, int zero);
+uint32_t g_strdup(const char *s);
+extern int rt_trace; // MP2_TRACE=1: log every Windows call the game makes
+#endif

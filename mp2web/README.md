@@ -1,0 +1,65 @@
+# Max Payne 2 in the browser (personal port)
+
+Static x86-to-C translation of the original game's programs, to be compiled to WebAssembly, with replacements
+for the Windows services the game uses (Direct3D 8 to WebGPU, DirectSound, input, files).
+
+## Rules for this project
+
+- **The game stays exactly as it is.** The original files are only read. `game/` holds untouched copies of the
+  programs taken from the zip; nothing here patches, edits or rewrites them. All behaviour comes from running the
+  game's own code, translated.
+- **Saves work the way maxpayne.cc does them.** The game's own save/load code runs unchanged. Its file calls go
+  to our file layer, which keeps the save folder in the browser's private storage (OPFS, a `save/` folder), with
+  writes done by a worker behind the game. Game data is read from a `game/` folder in the same storage.
+- Local and personal: the game files are not to be hosted publicly.
+
+## Layout
+
+- `tools/pe.py`: loads the game's EXE and DLLs into one fixed address space.
+- `tools/survey.py`: census of the machine code (`.venv/bin/python tools/survey.py game`).
+- `tools/lift.py`: the translator. `--modules a.dll,b.dll` limits it to some modules.
+- `host/rt.h`, `host/rt.c`: runtime the translated code runs on (memory, x87 helpers, call dispatch).
+- `host/win32.c`, `host/files.c`, `host/d3d8.c`, `host/main.c`: the Windows layer, files and registry, Direct3D 8, and the
+  native launcher.
+- `gamedata/`: the game folder extracted from the zip, read-only by design. `userdata/`: everything the game writes.
+- `tests/t_crt.c`: checks translated functions of the game's C runtime against this machine's C library.
+- `out/`: generated C and builds (can be deleted and regenerated).
+
+## Commands
+
+The Python environment does not survive being moved to another folder. Recreate it with:
+
+    uv venv .venv && uv pip install --python .venv/bin/python capstone
+
+Translate and test the C runtime (about 10 seconds):
+
+    .venv/bin/python tools/lift.py game out/crt --modules msvcr71.dll
+    .venv/bin/python tools/build_native.py out/crt tests/t_crt.c out/t_crt && ./out/t_crt
+
+Translate the whole game (about a minute; 240 C files):
+
+    .venv/bin/python tools/lift.py game out/full
+
+Rebuild what changed and run the native build of the game (first build takes about a minute):
+
+    ./run.sh
+    MP2_TRACE=1 ./out/mp2      # log every Windows call
+
+## Status
+
+- Translator covers the integer instruction set, x87 floating point, string operations and jump tables.
+- C runtime test: 1045 of 1045 checks pass (strings, memory, 64-bit integers, qsort with callbacks, x87 maths).
+- Whole game: 98.6% of 2.1 million instructions translate. The rest is MMX/SSE/3DNow (mostly the Bink video
+  library and optional fast paths) and bytes that are data, not code.
+- Whole game compiles and links natively. All 22 DLLs the EXE imports start. The EXE creates its window, loads
+  the Direct3D driver plug-in, creates the Direct3D device (1024x768, hardware T&L) and sets its first states.
+- Files and registry work: reads come from `gamedata/` (untouched), writes go to `userdata/`. The registry is
+  kept in `userdata/registry.txt`.
+- The game starts with its own `-nodialog` switch. The video settings its launcher would save are seeded.
+- Current stop: `CreateThread`, called by the Bink video library for the intro movies.
+- Not done yet: threads, exceptions, drawing (the device records state and resources but draws nothing),
+  audio, input, WebAssembly build.
+
+Debugging aids: `MP2_TRACE=1` logs every Windows and Direct3D call. `MP2_WATCH=<return address>` and
+`MP2_WATCH_TARGET=<function address>` report one call site or callee with the text its arguments point at.
+`MP2_ARGS` replaces the game's command-line switches. `tools/stub.py name:args:result` adds a placeholder call.

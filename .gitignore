@@ -1,0 +1,13 @@
+# The game itself, and anything made from it, never goes in the repository.
+mp2web/game/
+mp2web/gamedata/
+mp2web/userdata/
+mp2web/out/
+boxedwine-dl/
+
+# Local only
+mp2web/.venv/
+context.md
+.claude/
+.DS_Store
+__pycache__/
