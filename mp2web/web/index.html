@@ -58,13 +58,21 @@ async function walk(dir, prefix, out) {
     else out.push([prefix + name, h]);
   }
 }
+function pickWithInput() { // browsers without the folder picker (Brave, Firefox, Safari): a file input that takes a folder
+  return new Promise(resolve => {
+    const i = document.createElement('input');
+    i.type = 'file'; i.webkitdirectory = true; i.multiple = true;
+    i.onchange = () => resolve([...i.files].map(f => [f.webkitRelativePath.split('/').slice(1).join('/'), { getFile: async () => f }]));
+    i.click();
+  });
+}
 async function copyPicked() {
-  const src = await showDirectoryPicker();
+  let files = [];
+  if (window.showDirectoryPicker) await walk(await showDirectoryPicker(), '', files);
+  else files = await pickWithInput();
   const root = await navigator.storage.getDirectory();
   const game = await root.getDirectoryHandle('game', { create: true });
-  const files = [];
-  await walk(src, '', files);
-  if (!files.some(f => f[0].toLowerCase() === 'maxpayne2.exe')) { status('That folder has no MaxPayne2.exe.'); return; }
+  if (!files.some(f => f[0].toLowerCase() === 'maxpayne2.exe')) { status('That folder has no MaxPayne2.exe. Choose the folder that holds it.'); return; }
   hide();
   for (let i = 0; i < files.length; i++) {
     status(`Copying ${i + 1} of ${files.length}: ${files[i][0]}`);
@@ -113,8 +121,8 @@ async function boot() {
   if (!crossOriginIsolated) { status('This page must be served with cross-origin isolation headers. Use tools/serve.py.'); return; }
   const root = await navigator.storage.getDirectory();
   if (await haveGame(root)) { ready(); return; }
-  status('The game files are not in this browser yet. They stay on this computer.');
-  if (window.showDirectoryPicker) $('pick').hidden = false;
+  status('The game files are not in this browser yet. Choose your own Max Payne 2 folder. The files are copied into this browser only and stay on this computer.');
+  $('pick').hidden = false;
   try { if ((await fetch('gamedata/files.json')).ok) $('local').hidden = false; } catch {}
   if (params.has('autocopy')) copyLocal().catch(e => status('Copy failed: ' + e.message));
 }
