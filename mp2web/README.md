@@ -64,6 +64,8 @@ Rebuild what changed and run the native build of the game (first build takes abo
   New Game and the first level show correctly. Mouse and keyboard reach the game through DirectInput.
 - Sound works (`host/dsound.c`): DirectSound buffers, 3D positions and a mixer that plays through SDL audio.
   `MP2_SNDLOG=1` logs every sound call and the output level, `MP2_SNDDUMP=<file>` records the mixed output.
+  `MP2_GLERR=1` reports draws that GL refuses, `MP2_PROBE=x,y,secs` lists each draw that changes one pixel in the first frame after `secs` seconds.
+  With a save present, `MP2_INPUT=950:106:280320` picks "Resume Game" on the main menu.
 - Not done yet: sound in videos (Bink), EAX effects, keyboard in menus, clip planes, vertex blending,
   C++ exceptions.
 
