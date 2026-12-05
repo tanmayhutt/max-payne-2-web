@@ -78,7 +78,7 @@ static void post(uint32_t hwnd, uint32_t msg, uint32_t wp, uint32_t lp) {
 }
 
 // ---- input from the host, as Windows messages and key state ---------------------------------------------
-static uint8_t vk_down[256];
+static uint8_t vk_down[256], vk_char[256]; // keys held; the character each key typed when it went down
 static int cursor_x = 512, cursor_y = 384;
 static uint32_t input_target(void) { return capture_wnd ? capture_wnd : focus_wnd ? focus_wnd : active_wnd; }
 void window_key(uint32_t vk, uint32_t scan, int down, uint32_t ch) { // ch: the character it types, or 0
@@ -86,8 +86,8 @@ void window_key(uint32_t vk, uint32_t scan, int down, uint32_t ch) { // ch: the 
   int repeat = down && vk_down[vk];
   vk_down[vk] = (uint8_t)down;
   uint32_t lp = 1 | (scan << 16) | (repeat ? 1u << 30 : 0) | (down ? 0 : 3u << 30);
-  post(input_target(), down ? 0x100 : 0x101, vk, lp); // WM_KEYDOWN, WM_KEYUP
-  if (down && ch) post(input_target(), 0x102, ch, lp); // WM_CHAR
+  if (down) vk_char[vk] = (uint8_t)ch;
+  post(input_target(), down ? 0x100 : 0x101, vk, lp); // WM_KEYDOWN, WM_KEYUP; TranslateMessage makes the WM_CHAR
 }
 static uint32_t mouse_keys(void) { return (vk_down[1] ? 1u : 0) | (vk_down[2] ? 2u : 0) | (vk_down[4] ? 0x10u : 0); }
 void window_mouse_move(int x, int y, int relative) {
@@ -100,6 +100,48 @@ void window_mouse_button(int button, int down) { // 0 left, 1 right, 2 middle
   if (button < 0 || button > 2) return;
   vk_down[vk[button]] = (uint8_t)down;
   post(input_target(), msg[button] + (down ? 0 : 1), mouse_keys(), ((uint32_t)cursor_y << 16) | (uint32_t)cursor_x);
+}
+// GetKeyboardState: 0x80 for each key held.
+static void u_GetKeyboardState(Cpu *c) { // (256 bytes)
+  for (int i = 0; i < 256; i++) w8(ARG(0) + (uint32_t)i, vk_down[i] ? 0x80 : 0);
+  RET(1, 1);
+}
+// ToAscii: the character a key types, upper case with shift held. 1 if it types one, 0 if not.
+static void u_ToAscii(Cpu *c) { // (vk, scan code, key state, WORD *out, flags)
+  uint32_t vk = ARG(0), st = ARG(2);
+  if (vk > 255 || (ARG(1) & 0x8000) || !vk_char[vk]) RET(5, 0);
+  int shift = st && ((r8(st + 0x10) | r8(st + 0xA0) | r8(st + 0xA1)) & 0x80);
+  uint32_t ch = vk_char[vk];
+  if (shift && ch >= 'a' && ch <= 'z') ch -= 32;
+  w16(ARG(3), (uint16_t)ch);
+  RET(5, 1);
+}
+// TranslateMessage: a key that types a character gets a WM_CHAR after its WM_KEYDOWN, as on Windows.
+static void u_TranslateMessage(Cpu *c) { // (msg)
+  uint32_t m = ARG(0), msg = r32(m + 4), vk = r32(m + 8);
+  if ((msg == 0x100 || msg == 0x104) && vk < 256 && vk_char[vk]) { post(r32(m), msg == 0x100 ? 0x102 : 0x106, vk_char[vk], r32(m + 12)); RET(1, 1); }
+  RET(1, 0);
+}
+// TranslateAcceleratorA: a key in the game's accelerator table becomes the WM_COMMAND the table names, sent at once.
+// Table entries (the resource layout): flags, key, command, padding; flags 1 virtual key, 4 shift, 8 ctrl, 0x10 alt,
+// 0x80 last entry.
+static void u_TranslateAcceleratorA(Cpu *c) { // (hwnd, table, msg)
+  uint32_t t = ARG(1), m = ARG(2);
+  if (!t || !m) RET(3, 0);
+  uint32_t msg = r32(m + 4), key = r32(m + 8);
+  int keydown = msg == 0x100 || msg == 0x104, chr = msg == 0x102 || msg == 0x106;
+  if (!keydown && !chr) RET(3, 0);
+  int shift = vk_down[0x10] || vk_down[0xA0] || vk_down[0xA1], ctrl = vk_down[0x11] || vk_down[0xA2] || vk_down[0xA3];
+  int alt = vk_down[0x12] || vk_down[0xA4] || vk_down[0xA5] || msg == 0x104 || msg == 0x106;
+  for (int i = 0; i < 512; i++) {
+    uint32_t e = t + 8 * (uint32_t)i, f = r16(e), k = r16(e + 2), cmd = r16(e + 4);
+    int match;
+    if (f & 1) match = keydown && k == key && !!(f & 4) == shift && !!(f & 8) == ctrl && !!(f & 0x10) == alt;
+    else match = chr && k == key && !!(f & 0x10) == alt;
+    if (match) { send(c, ARG(0), 0x111, cmd | (1u << 16), 0); RET(3, 1); } // WM_COMMAND, from an accelerator
+    if (f & 0x80) break;
+  }
+  RET(3, 0);
 }
 static void u_GetKeyState(Cpu *c) { RET(1, ARG(0) < 256 && vk_down[ARG(0)] ? 0xFFFF8000u : 0); }
 static void u_GetAsyncKeyState(Cpu *c) { RET(1, ARG(0) < 256 && vk_down[ARG(0)] ? 0xFFFF8000u : 0); }
@@ -258,16 +300,26 @@ static void u_SendMessageA(Cpu *c) { uint32_t r = send(c, ARG(0), ARG(1), ARG(2)
 static void u_PostMessageA(Cpu *c) { post(ARG(0), ARG(1), ARG(2), ARG(3)); RET(4, 1); }
 static void u_PostQuitMessage(Cpu *c) { post(0, WM_QUIT, ARG(0), 0); RET(1, 0); }
 
-static int take(uint32_t o, int remove) {
-  if (q_head == q_tail) return 0;
-  Msg m = queue[q_head];
-  if (remove) q_head = (q_head + 1) % 1024;
+// A key message taken from the queue first goes to the game's keyboard hook (WH_KEYBOARD), as on Windows:
+// code 0 when the message is removed, 3 when it is only looked at. A hook that returns nonzero swallows it.
+static int take(Cpu *c, uint32_t o, int remove) {
+  Msg m;
+  for (;;) {
+    if (q_head == q_tail) return 0;
+    m = queue[q_head];
+    if (remove) q_head = (q_head + 1) % 1024;
+    if (hooks[2] && m.msg >= 0x100 && m.msg <= 0x105 && m.msg != 0x102 && m.msg != 0x103) {
+      uint32_t args[3] = {remove ? 0u : 3u, m.wp, m.lp};
+      if (rt_guest_call(c, hooks[2], 3, args) && remove) continue;
+    }
+    break;
+  }
   w32(o, m.hwnd); w32(o + 4, m.msg); w32(o + 8, m.wp); w32(o + 12, m.lp); w32(o + 16, 0); w32(o + 20, 0); w32(o + 24, 0);
   return 1;
 }
-static void u_PeekMessageA(Cpu *c) { RET(5, take(ARG(0), ARG(4) & 1)); } // (msg, hwnd, min, max, remove)
+static void u_PeekMessageA(Cpu *c) { RET(5, take(c, ARG(0), ARG(4) & 1)); } // (msg, hwnd, min, max, remove)
 static void u_GetMessageA(Cpu *c) { // (msg, hwnd, min, max): 0 on WM_QUIT
-  if (!take(ARG(0), 1)) rt_trap(c, r32(c->esp), "GetMessageA with an empty queue: the game would wait here for input");
+  if (!take(c, ARG(0), 1)) rt_trap(c, r32(c->esp), "GetMessageA with an empty queue: the game would wait here for input");
   RET(4, r32(ARG(0) + 4) != WM_QUIT);
 }
 static void u_DispatchMessageA(Cpu *c) { uint32_t o = ARG(0); uint32_t r = send(c, r32(o), r32(o + 4), r32(o + 8), r32(o + 12)); RET(1, r); }
@@ -405,6 +457,7 @@ static const struct { const char *name; HostFn fn; } fns[] = {
   {"user32.dll!GetClassInfoExA", u_GetClassInfoExA}, {"user32.dll!UnregisterClassA", u_UnregisterClassA}, {"user32.dll!GetClassNameA", u_GetClassNameA},
   {"user32.dll!GetClassLongA", u_GetClassLongA}, {"user32.dll!CreateWindowExA", u_CreateWindowExA}, {"user32.dll!DestroyWindow", u_DestroyWindow},
   {"user32.dll!ShowWindow", u_ShowWindow}, {"user32.dll!DefWindowProcA", u_DefWindowProcA}, {"user32.dll!CallWindowProcA", u_CallWindowProcA},
+  {"user32.dll!TranslateMessage", u_TranslateMessage}, {"user32.dll!GetKeyboardState", u_GetKeyboardState}, {"user32.dll!ToAscii", u_ToAscii}, {"user32.dll!TranslateAcceleratorA", u_TranslateAcceleratorA},
   {"user32.dll!GetKeyState", u_GetKeyState}, {"user32.dll!GetAsyncKeyState", u_GetAsyncKeyState}, {"user32.dll!GetCursorPos", u_GetCursorPos},
   {"user32.dll!SetCursorPos", u_SetCursorPos},
   {"user32.dll!SendMessageA", u_SendMessageA}, {"user32.dll!PostMessageA", u_PostMessageA}, {"user32.dll!PostQuitMessage", u_PostQuitMessage},

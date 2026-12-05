@@ -90,6 +90,8 @@ static void dd_GetDeviceData(Cpu *c) { // (this, item size, items or null, count
     n++;
   }
   if (!(ARG(4) & 1)) qhead[dev] = h;
+  { static int on = -1; if (on < 0) on = getenv("MP2_KEYLOG") != 0; // MP2_KEYLOG: what each buffered read hands the game
+    if (on && (n || want == 0)) fprintf(stderr, "dinput: GetDeviceData dev %u want %u gave %u out %x flags %x first ofs %x data %x\n", dev, want, n, out, ARG(4), n ? queue[dev][(h - n) & 255].ofs : 0, n ? queue[dev][(h - n) & 255].data : 0); }
   w32(ARG(3), n);
   RET(5, DI_OK);
 }

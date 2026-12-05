@@ -408,6 +408,20 @@ static void k_FindResourceA(Cpu *c) { // (module, name, type) -> address of the 
   RET(3, root + e);
 }
 static void k_LoadResource(Cpu *c) { uint32_t base = ARG(0) ? ARG(0) : exe()->base; RET(2, ARG(1) ? base + r32(ARG(1)) : 0); }
+// An accelerator table is the module's own RT_ACCELERATOR resource; its handle is the address of the entries.
+static void u_LoadAcceleratorsA(Cpu *c) { // (module, name)
+  uint32_t base = ARG(0) ? ARG(0) : exe()->base;
+  if (!mod_by_base(base)) RET(2, 0);
+  uint32_t opt = base + r32(base + 0x3C) + 24, root = r32(opt + 96 + 16);
+  if (!root) RET(2, 0);
+  root += base;
+  uint32_t e = res_find_entry(root, root, 9); // RT_ACCELERATOR
+  if (e & 0x80000000u) e = res_find_entry(root, root + (e & 0x7FFFFFFF), ARG(1));
+  if (e & 0x80000000u) { uint32_t d = root + (e & 0x7FFFFFFF); e = r16(d + 12) + r16(d + 14) ? r32(d + 16 + 4) : 0; }
+  else e = 0;
+  if (!e || (e & 0x80000000u)) { last_error = 1814; RET(2, 0); }
+  RET(2, base + r32(root + e));
+}
 static void k_SizeofResource(Cpu *c) { RET(2, ARG(1) ? r32(ARG(1) + 4) : 0); }
 static void k_LockResource(Cpu *c) { RET(1, ARG(0)); }
 
@@ -499,7 +513,7 @@ static const struct { const char *name; HostFn fn; } fns[] = {
   {"shlwapi.dll!PathIsUNCA", s_PathIsUNCA}, {"shlwapi.dll!PathRemoveExtensionA", s_PathRemoveExtensionA},
   {"shlwapi.dll!PathStripToRootA", s_PathStripToRootA}, {"kernel32.dll!MulDiv", k_MulDiv},
   {"kernel32.dll!GlobalAddAtomA", k_GlobalAddAtomA}, {"kernel32.dll!GlobalFindAtomA", k_GlobalFindAtomA},
-  {"kernel32.dll!FindResourceA", k_FindResourceA}, {"kernel32.dll!LoadResource", k_LoadResource},
+  {"user32.dll!LoadAcceleratorsA", u_LoadAcceleratorsA}, {"kernel32.dll!FindResourceA", k_FindResourceA}, {"kernel32.dll!LoadResource", k_LoadResource},
   {"kernel32.dll!SizeofResource", k_SizeofResource}, {"kernel32.dll!LockResource", k_LockResource},
   {"kernel32.dll!GetComputerNameA", k_GetComputerNameA},
   {"kernel32.dll!GetCommandLineW", k_GetCommandLineW}, {"user32.dll!RegisterWindowMessageA", u_RegisterWindowMessageA}, {"user32.dll!RegisterClipboardFormatA", u_RegisterWindowMessageA},
@@ -560,15 +574,13 @@ static const struct { const char *name; int nargs; uint32_t ret; } stubs[] = {
   {"kernel32.dll!SetThreadPriority", 2, 1}, {"kernel32.dll!GetThreadPriority", 1, 0}, {"kernel32.dll!SetPriorityClass", 2, 1},
   {"kernel32.dll!GetPriorityClass", 1, 0x20},
   // Window calls with nothing behind them yet: no drawing, no menus, no cursor.
-  {"user32.dll!UpdateWindow", 1, 1}, {"user32.dll!InvalidateRect", 3, 1}, {"user32.dll!ValidateRect", 2, 1}, {"user32.dll!TranslateMessage", 1, 0},
+  {"user32.dll!UpdateWindow", 1, 1}, {"user32.dll!InvalidateRect", 3, 1}, {"user32.dll!ValidateRect", 2, 1}, 
   {"user32.dll!ShowCursor", 1, 0}, {"user32.dll!SetCursor", 1, 0}, {"user32.dll!ClipCursor", 1, 1}, {"user32.dll!SetCursorPos", 2, 1},
   {"user32.dll!IsIconic", 1, 0}, {"user32.dll!IsZoomed", 1, 0}, {"user32.dll!GetMenu", 1, 0}, {"user32.dll!SetMenu", 2, 1},
   {"user32.dll!GetSystemMenu", 2, 0}, {"user32.dll!GetWindow", 2, 0}, {"user32.dll!GetTopWindow", 1, 0}, {"user32.dll!GetLastActivePopup", 1, 0},
   {"user32.dll!IsChild", 2, 0}, {"user32.dll!SetTimer", 4, 1}, {"user32.dll!KillTimer", 2, 1}, {"user32.dll!WaitMessage", 0, 1},
   {"user32.dll!BringWindowToTop", 1, 1}, {"user32.dll!GetQueueStatus", 1, 0}, {"user32.dll!MessageBeep", 1, 1},
   {"user32.dll!FindWindowA", 2, 0},
-  {"user32.dll!LoadAcceleratorsA", 2, 0x00AC0001},
-  {"user32.dll!TranslateAcceleratorA", 3, 0},
   {"kernel32.dll!IsProcessorFeaturePresent", 1, 0},
   {"kernel32.dll!HeapDestroy", 1, 1}, {"kernel32.dll!HeapValidate", 3, 1}, {"kernel32.dll!VirtualFree", 3, 1},
   {"kernel32.dll!GlobalUnlock", 1, 1}, {"kernel32.dll!FreeLibrary", 1, 1}, {"kernel32.dll!DisableThreadLibraryCalls", 1, 1},

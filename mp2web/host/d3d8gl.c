@@ -219,7 +219,9 @@ static void pump_events(void) {
   while (SDL_PollEvent(&e)) {
     switch (e.type) {
       case SDL_EVENT_QUIT: fprintf(stderr, "gfx: window closed\n"); exit(0);
-      case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: { const struct KeyMap *k = key_by_sdl(e.key.scancode); if (k && !e.key.repeat) key_event(k, e.type == SDL_EVENT_KEY_DOWN); break; }
+      case SDL_EVENT_KEY_DOWN: case SDL_EVENT_KEY_UP: { const struct KeyMap *k = key_by_sdl(e.key.scancode);
+        { static int on = -1; if (on < 0) on = getenv("MP2_KEYLOG") != 0; if (on) fprintf(stderr, "key: scancode %d %s repeat %d known %d\n", (int)e.key.scancode, e.type == SDL_EVENT_KEY_DOWN ? "down" : "up", (int)e.key.repeat, k != 0); } // MP2_KEYLOG: every key the host hands over
+        if (k && !e.key.repeat) key_event(k, e.type == SDL_EVENT_KEY_DOWN); break; }
       case SDL_EVENT_MOUSE_MOTION: input_mouse_move((int)e.motion.xrel, (int)e.motion.yrel, 0); window_mouse_move((int)e.motion.x, (int)e.motion.y, 0); break;
       case SDL_EVENT_MOUSE_WHEEL: input_mouse_move(0, 0, (int)(e.wheel.y * 120)); break;
       case SDL_EVENT_MOUSE_BUTTON_DOWN: case SDL_EVENT_MOUSE_BUTTON_UP: {
