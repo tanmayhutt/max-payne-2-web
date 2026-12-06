@@ -53,6 +53,28 @@
   :fullscreen canvas { width: min(100vw, calc(100vh * 4 / 3)); height: min(100vh, calc(100vw * 3 / 4)); }
   #bg { position: fixed; left: 12px; top: 12px; padding: 5px 10px; background: #00000099; color: #b9b8b6; font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; transition: opacity 600ms; z-index: 4; }
   #bg.gone { opacity: 0; }
+  /* Touch controls, only on touch screens: a stick on the left, a drag area to aim, buttons on the right. */
+  #touch { position: fixed; inset: 0; z-index: 3; touch-action: none; user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+  #look { position: absolute; top: 0; right: 0; bottom: 0; width: 58%; }
+  #stick { position: absolute; left: max(22px, env(safe-area-inset-left)); bottom: max(22px, env(safe-area-inset-bottom)); width: 148px; height: 148px; border-radius: 50%; border: 1px solid #ffffff2e; background: #ffffff0a; }
+  #stick i { position: absolute; left: 50%; top: 50%; width: 56px; height: 56px; margin: -28px 0 0 -28px; border-radius: 50%; background: #ffffff38; border: 1px solid #ffffff4d; }
+  .tb { position: absolute; width: 56px; height: 56px; padding: 0; border-radius: 50%; border: 1px solid #ffffff33; background: #00000059; color: #e8e6e3d9; font: 600 10px/1 system-ui, -apple-system, sans-serif; letter-spacing: 0.06em; text-transform: uppercase; display: flex; align-items: center; justify-content: center; }
+  .tb.on { background: #ffffff3d; border-color: #ffffff80; }
+  .tb.small { width: 46px; height: 46px; font-size: 9px; }
+  #t-fire { width: 82px; height: 82px; right: max(26px, env(safe-area-inset-right)); bottom: max(30px, env(safe-area-inset-bottom)); border-color: #b3352bb3; font-size: 12px; }
+  #t-slow { right: calc(max(26px, env(safe-area-inset-right)) + 96px); bottom: max(26px, env(safe-area-inset-bottom)); }
+  #t-jump { right: calc(max(26px, env(safe-area-inset-right)) + 12px); bottom: calc(max(30px, env(safe-area-inset-bottom)) + 96px); }
+  #t-dodge { right: calc(max(26px, env(safe-area-inset-right)) + 88px); bottom: calc(max(30px, env(safe-area-inset-bottom)) + 78px); }
+  #t-crouch { right: calc(max(26px, env(safe-area-inset-right)) + 164px); bottom: max(26px, env(safe-area-inset-bottom)); }
+  #t-use { right: calc(max(26px, env(safe-area-inset-right)) + 160px); bottom: calc(max(30px, env(safe-area-inset-bottom)) + 70px); }
+  #t-menu { left: max(18px, env(safe-area-inset-left)); top: max(14px, env(safe-area-inset-top)); }
+  #t-save { left: calc(max(18px, env(safe-area-inset-left)) + 56px); top: max(14px, env(safe-area-inset-top)); }
+  #t-pill { right: max(18px, env(safe-area-inset-right)); top: calc(max(14px, env(safe-area-inset-top)) + 52px); }
+  #t-reload { right: calc(max(18px, env(safe-area-inset-right)) + 56px); top: calc(max(14px, env(safe-area-inset-top)) + 52px); }
+  #t-next { right: calc(max(18px, env(safe-area-inset-right)) + 112px); top: calc(max(14px, env(safe-area-inset-top)) + 52px); }
+  #turn { position: fixed; inset: 0; z-index: 6; display: none; align-items: center; justify-content: center; padding: 32px; text-align: center; background: #0a0a0bf2; color: var(--ink); }
+  @media (orientation: portrait) { body.touch.playing #turn { display: flex; } }
+  body.touch #fs { top: max(14px, env(safe-area-inset-top)); }
   #log { position: fixed; left: 0; right: 0; bottom: 0; max-height: 40vh; overflow: auto; margin: 0; padding: 10px 14px; white-space: pre-wrap; text-align: left; font: 12px/1.4 ui-monospace, "SF Mono", Menlo, monospace; color: #a9a8a6; background: #000000e6; border-top: 1px solid var(--line); z-index: 5; }
 </style>
 </head>
@@ -75,6 +97,22 @@
 <div class="foot"><span>Personal port. Game files and saves stay in this browser.</span><button id="logbtn" type="button">Log (F2)</button></div>
 <div id="stage"><canvas id="canvas" width="1024" height="768" tabindex="0"></canvas><div id="hint" hidden></div>
   <button id="fs" type="button" aria-label="Fullscreen"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg>Fullscreen</button></div>
+<div id="touch" hidden>
+  <div id="look"></div>
+  <div id="stick"><i></i></div>
+  <button class="tb" id="t-fire" type="button">Fire</button>
+  <button class="tb" id="t-slow" type="button">Slow</button>
+  <button class="tb" id="t-jump" type="button">Jump</button>
+  <button class="tb" id="t-dodge" type="button">Dodge</button>
+  <button class="tb" id="t-crouch" type="button">Crouch</button>
+  <button class="tb" id="t-use" type="button">Use</button>
+  <button class="tb small" id="t-menu" type="button">Menu</button>
+  <button class="tb small" id="t-save" type="button">Save</button>
+  <button class="tb small" id="t-pill" type="button">Pill</button>
+  <button class="tb small" id="t-reload" type="button">Reload</button>
+  <button class="tb small" id="t-next" type="button">Gun</button>
+</div>
+<div id="turn"><p>Turn your device sideways to play.</p></div>
 <div id="bg" hidden></div>
 <pre id="log" hidden></pre>
 <script>
@@ -320,12 +358,77 @@ function ready() {
   $('start').hidden = false; $('wipe').hidden = false;
   if (params.has('autostart') || hosted) start();
 }
+// ---- touch controls ----
+// Each control becomes the key or mouse input the game already knows (its default bindings), handed to the game
+// through Module._mp2_touch: 1 key (DirectInput code, down), 2 mouse move, 3 mouse button, 4 wheel steps.
+const touchMode = params.get('touch') === '1' || (params.get('touch') !== '0' && matchMedia('(pointer: coarse)').matches);
+const pressedAt = {};
+function send(kind, a, b) {
+  if (!window.Module || !Module._mp2_touch) return;
+  if (kind === 1 || kind === 3) { // a quick tap still lasts a few frames, so the game sees it
+    const id = kind + ':' + a;
+    clearTimeout(pressedAt[id + 't']);
+    if (b) pressedAt[id] = performance.now();
+    else { const left = 90 - (performance.now() - (pressedAt[id] || 0)); if (left > 0) { pressedAt[id + 't'] = setTimeout(() => Module._mp2_touch(kind, a, 0), left); return; } }
+  }
+  Module._mp2_touch(kind, a, b);
+}
+function touchStart() {
+  document.body.classList.add('touch');
+  $('touch').hidden = false;
+  hint('Stick: move and pick menu items. Use: choose. Drag the right side to aim.');
+  setTimeout(() => $('hint').classList.add('gone'), 6000);
+  const once = () => { if (!params.has('window')) fullscreen(); };
+  $('touch').addEventListener('pointerdown', once, { once: true });
+  // Buttons: held while touched. Use sends Enter, which is both Use in play and Choose in menus.
+  const buttons = { 't-fire': [3, 0], 't-slow': [3, 1], 't-jump': [1, 0x39], 't-dodge': [1, 0x2A], 't-crouch': [1, 0x2E],
+    't-use': [1, 0x1C], 't-menu': [1, 0x01], 't-save': [1, 0x3F], 't-pill': [1, 0x0F], 't-reload': [1, 0x13] };
+  for (const [id, [kind, code]] of Object.entries(buttons)) {
+    const el = $(id);
+    const up = () => { if (!el.classList.contains('on')) return; el.classList.remove('on'); send(kind, code, 0); };
+    el.addEventListener('pointerdown', e => { e.preventDefault(); el.setPointerCapture(e.pointerId); el.classList.add('on'); send(kind, code, 1); });
+    for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) el.addEventListener(t, up);
+    releases.push(up);
+  }
+  $('t-next').addEventListener('pointerdown', e => { e.preventDefault(); send(4, -1, 0); });
+  // Stick: the arrow keys, which move Max and step through menus.
+  const stick = $('stick'), knob = stick.firstElementChild, held = {};
+  const arrows = { up: 0xC8, down: 0xD0, left: 0xCB, right: 0xCD };
+  const set = (dir, on) => { if (!!held[dir] === on) return; held[dir] = on; send(1, arrows[dir], on ? 1 : 0); };
+  let sid = null;
+  const move = e => {
+    const r = stick.getBoundingClientRect(), R = r.width / 2;
+    let x = (e.clientX - r.left - R) / R, y = (e.clientY - r.top - R) / R;
+    const len = Math.hypot(x, y); if (len > 1) { x /= len; y /= len; }
+    knob.style.transform = `translate(${x * R * 0.55}px, ${y * R * 0.55}px)`;
+    set('up', y < -0.4); set('down', y > 0.4); set('left', x < -0.4); set('right', x > 0.4);
+  };
+  const end = () => { sid = null; knob.style.transform = ''; for (const d in arrows) set(d, false); };
+  stick.addEventListener('pointerdown', e => { e.preventDefault(); sid = e.pointerId; stick.setPointerCapture(sid); move(e); });
+  stick.addEventListener('pointermove', e => { if (e.pointerId === sid) move(e); });
+  for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) stick.addEventListener(t, e => { if (e.pointerId === sid) end(); });
+  releases.push(end);
+  // Aim: dragging the right side moves the mouse.
+  const look = $('look');
+  let lid = null, lx = 0, ly = 0, fx = 0, fy = 0;
+  look.addEventListener('pointerdown', e => { e.preventDefault(); lid = e.pointerId; look.setPointerCapture(lid); lx = e.clientX; ly = e.clientY; });
+  look.addEventListener('pointermove', e => {
+    if (e.pointerId !== lid) return;
+    fx += (e.clientX - lx) * 1.8; fy += (e.clientY - ly) * 1.8; lx = e.clientX; ly = e.clientY;
+    const dx = Math.trunc(fx), dy = Math.trunc(fy);
+    if (dx || dy) { send(2, dx, dy); fx -= dx; fy -= dy; }
+  });
+  for (const t of ['pointerup', 'pointercancel', 'lostpointercapture']) look.addEventListener(t, e => { if (e.pointerId === lid) lid = null; });
+  document.addEventListener('visibilitychange', () => { if (document.hidden) releases.forEach(f => f()); });
+}
+const releases = [];
 function start() {
   hide();
   status('Starting. The intro video plays first.');
   document.body.classList.add('playing');
   const canvas = $('canvas');
-  hint('Click the game for fullscreen, sound and mouse control. Esc leaves fullscreen.');
+  if (touchMode) touchStart();
+  else hint('Click the game for fullscreen, sound and mouse control. Esc leaves fullscreen.');
   canvas.addEventListener('click', () => {
     canvas.focus(); $('hint').classList.add('gone');
     if (!params.has('nolock')) { if (!params.has('window')) fullscreen(); canvas.requestPointerLock(); } // ?window=1 keeps it in the page

@@ -14,6 +14,9 @@
 #include "win32.h"
 #include "d3d8.h"
 #include <SDL3/SDL.h>
+#ifdef __EMSCRIPTEN__
+#include <emscripten.h>
+#endif
 #include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -236,8 +239,35 @@ unsigned key_char_of_vk(unsigned vk) {
   for (unsigned i = 0; i < sizeof keymap / sizeof *keymap; i++) if (keymap[i].vk == vk) return keymap[i].ch;
   return 0;
 }
+#ifdef __EMSCRIPTEN__
+// On-screen touch controls in the page call mp2_touch on the page's main thread. Events wait here until
+// pump_events, which runs on the same thread while the game thread waits, so the game never sees them mid-frame.
+// kind 1: key (DirectInput code, down); 2: mouse move (dx, dy); 3: mouse button (button, down); 4: wheel (steps).
+static int touchq[256][3];
+static unsigned tq_head, tq_tail;
+EMSCRIPTEN_KEEPALIVE void mp2_touch(int kind, int a, int b) {
+  if (tq_tail - tq_head >= 256) return;
+  int *q = touchq[tq_tail++ & 255];
+  q[0] = kind; q[1] = a; q[2] = b;
+}
+static void touch_drain(void) {
+  while (tq_head != tq_tail) {
+    int *q = touchq[tq_head++ & 255];
+    const struct KeyMap *k;
+    switch (q[0]) {
+      case 1: if ((k = key_by_dik((unsigned)q[1]))) key_event(k, q[2] != 0); break;
+      case 2: input_mouse_move(q[1], q[2], 0); window_mouse_move(q[1], q[2], 1); break;
+      case 3: input_mouse_button(q[1], q[2] != 0); window_mouse_button(q[1], q[2] != 0); break;
+      case 4: input_mouse_move(0, 0, q[1] * 120); break;
+    }
+  }
+}
+#endif
 static void pump_events(void) {
   SDL_Event e;
+#ifdef __EMSCRIPTEN__
+  touch_drain();
+#endif
   while (SDL_PollEvent(&e)) {
     switch (e.type) {
       case SDL_EVENT_QUIT: fprintf(stderr, "gfx: window closed\n"); exit(0);
