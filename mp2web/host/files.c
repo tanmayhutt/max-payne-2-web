@@ -886,6 +886,24 @@ static void reg_load(void) {
   static const char adv[] = "HKCU\\software\\Remedy Entertainment\\Max Payne 2\\Advanced Settings";
   reg_default_int(adv, "Sounds", 1);
   reg_default_int(adv, "SoundChannels", 2); // 0 low, 1 medium, 2 high; anything else means no channels
+  // Detail settings at the launcher's highest choices. Without them the game picks Medium. Lists are 0 low, 1 medium,
+  // 2 high (texture filtering: bilinear, trilinear, anisotropic); switches are 0 off, 1 on. Antialiasing stays off.
+  static const char *const high[] = {"TextureFiltering", "TextureColorDepth", "TextureResolution", "CharacterShadows", "Decals",
+                                     "Projectiles", "MaterialVariations", "PostProcessEffects"};
+  for (unsigned i = 0; i < sizeof high / sizeof *high; i++) reg_default_int(adv, high[i], 2);
+  static const char *const on[] = {"PixelShaderSkinning", "CubicEnvironmentMaps", "HighDetailParticles", "HighDetailRagdolls",
+                                   "Mirrors", "Flares", "Fogging"};
+  for (unsigned i = 0; i < sizeof on / sizeof *on; i++) reg_default_int(adv, on[i], 1);
+  // Subtitles on. The game stored "off" in earlier runs, so they are switched on once, by version; after that
+  // the player's choice in Options stands.
+  static const char port[] = "HKCU\\software\\Max Payne 2 Web";
+  RegVal *ver = reg_find(port, "Defaults Version");
+  if (!ver || ver->size < 4 || *(uint32_t *)ver->data < 1) {
+    uint32_t one = 1;
+    reg_put("HKCU\\software\\Remedy Entertainment\\Max Payne 2\\Other Settings", "Subtitles Toggle", 4, &one, 4);
+    reg_put(port, "Defaults Version", 4, &one, 4);
+    reg_save();
+  }
 }
 static void a_RegSetValueExA(Cpu *c) { // (key, name, reserved, type, data, size)
   const char *k = key_name(ARG(0));
