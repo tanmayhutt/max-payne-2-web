@@ -1,10 +1,18 @@
 {
+  "id": "./",
   "name": "Max Payne 2",
   "short_name": "Max Payne 2",
+  "description": "Max Payne 2, playable in the browser. Saves stay on your device.",
   "start_url": "./",
   "scope": "./",
   "display": "fullscreen",
+  "display_override": ["fullscreen", "standalone"],
   "orientation": "landscape",
   "background_color": "#0a0a0b",
-  "theme_color": "#0a0a0b"
+  "theme_color": "#0a0a0b",
+  "icons": [
+    { "src": "icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icon-maskable-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
 }

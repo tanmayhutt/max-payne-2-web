@@ -9,6 +9,8 @@
 <meta name="apple-mobile-web-app-status-bar-style" content="black">
 <meta name="apple-mobile-web-app-title" content="Max Payne 2">
 <link rel="manifest" href="manifest.json" crossorigin="use-credentials">
+<link rel="icon" href="icon-192.png" type="image/png">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
 <title>Max Payne 2</title>
 <meta name="description" content="Max Payne 2, playable in the browser. Saves stay on your device.">
 <meta property="og:type" content="website">
@@ -65,6 +67,8 @@
   #fs:hover { opacity: 1; background: #000000cc; }
   #fs svg { width: 14px; height: 14px; }
   :fullscreen #fs { opacity: 0; pointer-events: none; }
+  #home { position: fixed; top: max(14px, env(safe-area-inset-top)); right: max(14px, env(safe-area-inset-right)); z-index: 4; max-width: 260px; padding: 8px 12px; font-size: 12px; line-height: 1.4; background: #000000b3; border: 1px solid #ffffff2e; color: #d8d7d5; }
+  #home button { margin-top: 6px; font-size: 11px; padding: 2px 8px; }
   :fullscreen canvas { width: min(100vw, calc(100vh * 4 / 3)); height: min(100vh, calc(100vw * 3 / 4)); }
   #bg { position: fixed; left: 12px; top: 12px; padding: 5px 10px; background: #00000099; color: #b9b8b6; font-size: 12px; font-variant-numeric: tabular-nums; pointer-events: none; transition: opacity 600ms; z-index: 4; }
   #bg.gone { opacity: 0; }
@@ -109,7 +113,7 @@
   </div>
   <p id="note" hidden></p>
 </main>
-<div class="foot"><span>Personal port. Game files and saves stay in this browser.</span><button id="logbtn" type="button">Log (F2)</button></div>
+<div class="foot"><span>Personal port. Game files and saves stay in this browser.</span><button id="install" type="button" hidden>Install app</button><button id="logbtn" type="button">Log (F2)</button></div>
 <div id="stage"><canvas id="canvas" width="1024" height="768" tabindex="0"></canvas><div id="hint" hidden></div>
   <button id="fs" type="button" aria-label="Fullscreen"><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4"/></svg>Fullscreen</button></div>
 <div id="touch" hidden>
@@ -127,6 +131,7 @@
   <button class="tb small" id="t-reload" type="button">Reload</button>
   <button class="tb small" id="t-next" type="button">Gun</button>
 </div>
+<div id="home" hidden><span id="hometext">For fullscreen on iPhone, tap Share, then Add to Home Screen, and open the game from there.</span><br><button id="homeok" type="button">OK</button></div>
 <div id="turn"><p>Turn your device sideways to play.</p></div>
 <div id="bg" hidden></div>
 <pre id="log" hidden></pre>
@@ -148,11 +153,16 @@ const MB = 1048576;
 
 function note(t) { $('note').textContent = t || ''; $('note').hidden = !t; }
 function hint(t, stay) { const h = $('hint'); h.textContent = t; h.hidden = false; h.classList.remove('gone'); if (!stay) setTimeout(() => h.classList.add('gone'), 6000); }
-function fullscreen() { // the whole stage, so the picture keeps its shape with black at the sides
-  const el = $('stage');
-  if (document.fullscreenElement) return;
-  const p = (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el);
-  if (p && p.then) p.then(lockEsc, () => {});
+// Fullscreen takes the whole page, so the touch controls stay on screen with the game. On a phone it also keeps the
+// screen sideways. iPhone Safari has no fullscreen for pages: there the game goes fullscreen from the Home Screen.
+const canFullscreen = !!(document.fullscreenEnabled || document.webkitFullscreenEnabled);
+const fromHomeScreen = navigator.standalone === true || matchMedia('(display-mode: fullscreen), (display-mode: standalone)').matches;
+function fullscreen() {
+  const el = document.documentElement;
+  if (document.fullscreenElement || document.webkitFullscreenElement || !canFullscreen) return;
+  const p = (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el, { navigationUI: 'hide' });
+  const after = () => { lockEsc(); if (screen.orientation && screen.orientation.lock && touchMode) screen.orientation.lock('landscape').catch(() => {}); };
+  if (p && p.then) p.then(after, () => {}); else after();
 }
 // Esc belongs to the game (skip a cutscene, open the menu). In fullscreen, Chrome and Edge hand it over when asked:
 // a short press reaches the game, holding Esc still leaves fullscreen. Other browsers keep Esc to leave fullscreen
@@ -410,8 +420,9 @@ function touchStart() {
   $('touch').hidden = false;
   hint('Stick: move and pick menu items. Use: choose. Drag the right side to aim.');
   setTimeout(() => $('hint').classList.add('gone'), 6000);
+  // A finger may start fullscreen only as it lifts, so the first tap that ends goes fullscreen.
   const once = () => { if (!params.has('window')) fullscreen(); };
-  $('touch').addEventListener('pointerdown', once, { once: true });
+  $('touch').addEventListener('pointerup', once, { once: true });
   // Buttons: held while touched. Use sends Enter, which is both Use in play and Choose in menus.
   const buttons = { 't-fire': [3, 0], 't-slow': [3, 1], 't-jump': [1, 0x39], 't-dodge': [1, 0x2A], 't-crouch': [1, 0x2E],
     't-use': [1, 0x1C], 't-menu': [1, 0x01], 't-save': [1, 0x3F], 't-pill': [1, 0x0F], 't-reload': [1, 0x13] };
@@ -498,6 +509,27 @@ $('local').onclick = () => copyLocal().catch(e => copyFailed(e, 'local'));
 $('start').onclick = start;
 $('logbtn').onclick = toggleLog;
 $('fs').onclick = () => { fullscreen(); $('canvas').focus(); };
+if (!canFullscreen) { // iPhone: no fullscreen button that cannot work; say how to get it instead
+  $('fs').hidden = true;
+  if (!fromHomeScreen && matchMedia('(pointer: coarse)').matches) $('home').hidden = false;
+}
+$('homeok').onclick = () => { $('home').hidden = true; };
+// Install as an app. Chrome and Edge (desktop and Android) offer their own prompt. Safari has none,
+// so the button says where its menu item is instead.
+let installPrompt = null;
+const isApple = /Mac|iPhone|iPad/.test(navigator.platform) || (navigator.userAgent.includes('Mac') && navigator.maxTouchPoints > 1);
+const isSafari = isApple && /Safari/.test(navigator.userAgent) && !/Chrome|CriOS|Edg|FxiOS|Firefox/.test(navigator.userAgent);
+if (!fromHomeScreen && isSafari) $('install').hidden = false;
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installPrompt = e; $('install').hidden = false; });
+addEventListener('appinstalled', () => { installPrompt = null; $('install').hidden = true; });
+$('install').onclick = async () => {
+  if (installPrompt) { installPrompt.prompt(); await installPrompt.userChoice; installPrompt = null; $('install').hidden = true; return; }
+  $('hometext').textContent = matchMedia('(pointer: coarse)').matches
+    ? 'To install, tap Share, then Add to Home Screen.'
+    : 'To install, open the File menu in Safari and choose Add to Dock.';
+  $('home').hidden = false;
+};
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(() => {});
 addEventListener('keydown', e => { if (e.key === 'F2') { e.preventDefault(); toggleLog(); } });
 $('wipe').onclick = async () => {
   if (!confirm('Remove the game files from this browser? Saves are kept.')) return;

@@ -49,6 +49,6 @@ link = ['emcc', *cflags, '-O1', *host, '@' + lst, '-o', os.path.join(web, 'mp2.j
 r = subprocess.run(link)
 if r.returncode == 0:
     shutil.copy(os.path.join(here, 'web', 'index.html'), os.path.join(web, 'index.html'))
-    shutil.copy(os.path.join(here, 'web', 'manifest.json'), os.path.join(web, 'manifest.json'))
-    shutil.copy(os.path.join(here, 'web', 'og.jpg'), os.path.join(web, 'og.jpg'))
+    for name in ('manifest.json', 'og.jpg', 'sw.js', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png', 'apple-touch-icon.png'):
+        shutil.copy(os.path.join(here, 'web', name), os.path.join(web, name))
 sys.exit(r.returncode)
