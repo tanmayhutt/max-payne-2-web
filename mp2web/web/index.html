@@ -137,8 +137,25 @@ function fullscreen() { // the whole stage, so the picture keeps its shape with 
   const el = $('stage');
   if (document.fullscreenElement) return;
   const p = (el.requestFullscreen || el.webkitRequestFullscreen)?.call(el);
-  if (p && p.catch) p.catch(() => {});
+  if (p && p.then) p.then(lockEsc, () => {});
 }
+// Esc belongs to the game (skip a cutscene, open the menu). In fullscreen, Chrome and Edge hand it over when asked:
+// a short press reaches the game, holding Esc still leaves fullscreen. Other browsers keep Esc to leave fullscreen
+// or free the mouse; then the game is sent an Esc as well, so one press does both.
+function lockEsc() { if (navigator.keyboard && navigator.keyboard.lock) navigator.keyboard.lock(['Escape']).catch(() => {}); }
+let lastEsc = 0, wasLocked = false;
+addEventListener('keydown', e => { if (e.code === 'Escape') lastEsc = performance.now(); }, true);
+function escToGame() {
+  if (!document.body.classList.contains('playing') || performance.now() - lastEsc < 500) return; // the game had the key itself
+  lastEsc = performance.now(); // leaving fullscreen and freeing the mouse can both report the same press
+  send(1, 0x01, 1); send(1, 0x01, 0);
+}
+document.addEventListener('pointerlockchange', () => {
+  const locked = !!document.pointerLockElement;
+  if (wasLocked && !locked) setTimeout(escToGame, 50);
+  wasLocked = locked;
+});
+document.addEventListener('fullscreenchange', () => { if (!document.fullscreenElement && !wasLocked) setTimeout(escToGame, 50); });
 function toggleLog() { $('log').hidden = !$('log').hidden; }
 
 // ---- progress of a copy: bytes where the sizes are known, otherwise files ----
@@ -428,7 +445,7 @@ function start() {
   document.body.classList.add('playing');
   const canvas = $('canvas');
   if (touchMode) touchStart();
-  else hint('Click the game for fullscreen, sound and mouse control. Esc leaves fullscreen.');
+  else hint('Click the game for fullscreen, sound and mouse control. Esc skips scenes and opens the menu.');
   canvas.addEventListener('click', () => {
     canvas.focus(); $('hint').classList.add('gone');
     if (!params.has('nolock')) { if (!params.has('window')) fullscreen(); canvas.requestPointerLock(); } // ?window=1 keeps it in the page
