@@ -50,4 +50,5 @@ r = subprocess.run(link)
 if r.returncode == 0:
     shutil.copy(os.path.join(here, 'web', 'index.html'), os.path.join(web, 'index.html'))
     shutil.copy(os.path.join(here, 'web', 'manifest.json'), os.path.join(web, 'manifest.json'))
+    shutil.copy(os.path.join(here, 'web', 'og.jpg'), os.path.join(web, 'og.jpg'))
 sys.exit(r.returncode)
