@@ -1,0 +1,10 @@
+{
+  "name": "Max Payne 2",
+  "short_name": "Max Payne 2",
+  "start_url": "./",
+  "scope": "./",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#0a0a0b",
+  "theme_color": "#0a0a0b"
+}

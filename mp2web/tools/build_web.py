@@ -49,4 +49,5 @@ link = ['emcc', *cflags, '-O1', *host, '@' + lst, '-o', os.path.join(web, 'mp2.j
 r = subprocess.run(link)
 if r.returncode == 0:
     shutil.copy(os.path.join(here, 'web', 'index.html'), os.path.join(web, 'index.html'))
+    shutil.copy(os.path.join(here, 'web', 'manifest.json'), os.path.join(web, 'manifest.json'))
 sys.exit(r.returncode)
