@@ -17,7 +17,9 @@ static unsigned qhead[3], qtail[3], seq;
 static void push(int dev, uint32_t ofs, uint32_t data) {
   if (qtail[dev] - qhead[dev] == 256) qhead[dev]++; // full: drop the oldest
   Event *e = &queue[dev][qtail[dev]++ & 255];
-  e->ofs = ofs; e->data = data; e->time = (uint32_t)(clock() * 1000 / CLOCKS_PER_SEC); e->seq = seq++;
+  struct timespec ts; // the GetTickCount clock: the game compares event times with it
+  clock_gettime(CLOCK_MONOTONIC, &ts);
+  e->ofs = ofs; e->data = data; e->time = (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000); e->seq = seq++;
 }
 // The host's input source (window events, later browser events) calls these.
 void input_key(uint8_t dik, int down) {

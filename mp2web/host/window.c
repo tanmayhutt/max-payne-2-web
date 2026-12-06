@@ -3,6 +3,7 @@
 #include "win32.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #define HWND0 0x00050000u
 #define MAXWIN 256
@@ -115,6 +116,53 @@ static void u_ToAscii(Cpu *c) { // (vk, scan code, key state, WORD *out, flags)
   if (shift && ch >= 'a' && ch <= 'z') ch -= 32;
   w16(ARG(3), (uint16_t)ch);
   RET(5, 1);
+}
+// Key names, as Windows gives them for a US keyboard. Index: scan code, 0x80 added for extended keys.
+static const char *key_name(unsigned code) {
+  static const char *const named[][2] = {
+    {"\x01", "Esc"}, {"\x0c", "-"}, {"\x0d", "="}, {"\x0e", "Backspace"}, {"\x0f", "Tab"}, {"\x1a", "["}, {"\x1b", "]"},
+    {"\x1c", "Enter"}, {"\x1d", "Ctrl"}, {"\x27", ";"}, {"\x28", "'"}, {"\x29", "`"}, {"\x2a", "Shift"}, {"\x2b", "\\"},
+    {"\x33", ","}, {"\x34", "."}, {"\x35", "/"}, {"\x36", "Right Shift"}, {"\x37", "Num *"}, {"\x38", "Alt"}, {"\x39", "Space"},
+    {"\x3a", "Caps Lock"}, {"\x45", "Pause"}, {"\x46", "Scroll Lock"}, {"\x47", "Num 7"}, {"\x48", "Num 8"}, {"\x49", "Num 9"},
+    {"\x4a", "Num -"}, {"\x4b", "Num 4"}, {"\x4c", "Num 5"}, {"\x4d", "Num 6"}, {"\x4e", "Num +"}, {"\x4f", "Num 1"},
+    {"\x50", "Num 2"}, {"\x51", "Num 3"}, {"\x52", "Num 0"}, {"\x53", "Num Del"}, {"\x56", "\\"}, {"\x57", "F11"}, {"\x58", "F12"},
+    {"\x9c", "Num Enter"}, {"\x9d", "Right Ctrl"}, {"\xb5", "Num /"}, {"\xb7", "Prnt Scrn"}, {"\xb8", "Right Alt"},
+    {"\xc5", "Num Lock"}, {"\xc7", "Home"}, {"\xc8", "Up"}, {"\xc9", "Page Up"}, {"\xcb", "Left"}, {"\xcd", "Right"},
+    {"\xcf", "End"}, {"\xd0", "Down"}, {"\xd1", "Page Down"}, {"\xd2", "Insert"}, {"\xd3", "Delete"},
+    {"\xdb", "Left Windows"}, {"\xdc", "Right Windows"}, {"\xdd", "Application"}};
+  static const char *const rows[] = {"1234567890", "QWERTYUIOP", "ASDFGHJKL", "ZXCVBNM"};
+  static const unsigned first[] = {0x02, 0x10, 0x1E, 0x2C};
+  static char one[2];
+  for (unsigned i = 0; i < sizeof named / sizeof *named; i++) if ((unsigned char)named[i][0][0] == code) return named[i][1];
+  for (int r = 0; r < 4; r++)
+    if (code >= first[r] && code < first[r] + strlen(rows[r])) { one[0] = rows[r][code - first[r]]; one[1] = 0; return one; }
+  if (code >= 0x3B && code <= 0x44) { static char f[4]; snprintf(f, sizeof f, "F%u", code - 0x3A); return f; }
+  return 0;
+}
+static void u_GetKeyNameTextA(Cpu *c) { // (lParam, buffer, size): bits 16-23 scan code, 24 extended, 25 left and right alike
+  uint32_t lp = ARG(0), size = ARG(2);
+  unsigned code = ((lp >> 16) & 0x7F) | (lp & (1u << 24) ? 0x80 : 0);
+  if (lp & (1u << 25)) { if (code == 0x36) code = 0x2A; if (code == 0x9D) code = 0x1D; if (code == 0xB8) code = 0x38; }
+  const char *n = key_name(code);
+  if (!n || !size) { if (size) w8(ARG(1), 0); RET(3, 0); }
+  uint32_t len = (uint32_t)strlen(n);
+  if (len > size - 1) len = size - 1;
+  memcpy(P(ARG(1)), n, len);
+  w8(ARG(1) + len, 0);
+  RET(3, len);
+}
+static void u_MapVirtualKeyA(Cpu *c) { // (code, type): 0 key to scan code, 1 and 3 scan code to key, 2 key to character
+  uint32_t code = ARG(0), type = ARG(1), r = 0;
+  if (type == 0) r = key_scan_of_vk(code) & 0x7F;
+  else if (type == 1 || type == 3) r = key_vk_of_scan(code & 0x7F);
+  else if (type == 2) { r = key_char_of_vk(code); if (r >= 'a' && r <= 'z') r -= 32; }
+  RET(2, r);
+}
+static void u_VkKeyScanA(Cpu *c) { // (character): key in the low byte, 1 in the high byte when shift is needed
+  uint32_t ch = ARG(0) & 0xFF, shift = 0;
+  if (ch >= 'A' && ch <= 'Z') { ch += 32; shift = 0x100; }
+  for (uint32_t vk = 1; vk < 256; vk++) if (key_char_of_vk(vk) == ch) RET(1, vk | shift);
+  RET(1, 0xFFFF);
 }
 // TranslateMessage: a key that types a character gets a WM_CHAR after its WM_KEYDOWN, as on Windows.
 static void u_TranslateMessage(Cpu *c) { // (msg)
@@ -457,7 +505,7 @@ static const struct { const char *name; HostFn fn; } fns[] = {
   {"user32.dll!GetClassInfoExA", u_GetClassInfoExA}, {"user32.dll!UnregisterClassA", u_UnregisterClassA}, {"user32.dll!GetClassNameA", u_GetClassNameA},
   {"user32.dll!GetClassLongA", u_GetClassLongA}, {"user32.dll!CreateWindowExA", u_CreateWindowExA}, {"user32.dll!DestroyWindow", u_DestroyWindow},
   {"user32.dll!ShowWindow", u_ShowWindow}, {"user32.dll!DefWindowProcA", u_DefWindowProcA}, {"user32.dll!CallWindowProcA", u_CallWindowProcA},
-  {"user32.dll!TranslateMessage", u_TranslateMessage}, {"user32.dll!GetKeyboardState", u_GetKeyboardState}, {"user32.dll!ToAscii", u_ToAscii}, {"user32.dll!TranslateAcceleratorA", u_TranslateAcceleratorA},
+  {"user32.dll!TranslateMessage", u_TranslateMessage}, {"user32.dll!GetKeyboardState", u_GetKeyboardState}, {"user32.dll!ToAscii", u_ToAscii}, {"user32.dll!GetKeyNameTextA", u_GetKeyNameTextA}, {"user32.dll!MapVirtualKeyA", u_MapVirtualKeyA}, {"user32.dll!VkKeyScanA", u_VkKeyScanA}, {"user32.dll!TranslateAcceleratorA", u_TranslateAcceleratorA},
   {"user32.dll!GetKeyState", u_GetKeyState}, {"user32.dll!GetAsyncKeyState", u_GetAsyncKeyState}, {"user32.dll!GetCursorPos", u_GetCursorPos},
   {"user32.dll!SetCursorPos", u_SetCursorPos},
   {"user32.dll!SendMessageA", u_SendMessageA}, {"user32.dll!PostMessageA", u_PostMessageA}, {"user32.dll!PostQuitMessage", u_PostQuitMessage},

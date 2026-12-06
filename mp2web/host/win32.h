@@ -20,6 +20,9 @@ void snd_start(void); // start the sound output; called on the thread that owns 
 void window_key(uint32_t vk, uint32_t scan, int down, uint32_t ch); // input from the host, as Windows messages
 void window_mouse_move(int x, int y, int relative);
 void window_mouse_button(int button, int down);
+unsigned key_vk_of_scan(unsigned scan); // the host's key table: scan code (0x80 = extended) to virtual key, and back
+unsigned key_scan_of_vk(unsigned vk);
+unsigned key_char_of_vk(unsigned vk);  // the character a key types without shift, or 0
 void input_key(uint8_t dik, int down);   // input from the host: DirectInput key code
 void input_mouse_move(int dx, int dy, int dz);
 void input_mouse_button(int button, int down);

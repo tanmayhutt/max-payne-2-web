@@ -226,6 +226,16 @@ static const struct KeyMap *key_by_dik(unsigned dik) {
   for (unsigned i = 0; i < sizeof keymap / sizeof *keymap; i++) if (keymap[i].dik == dik) return &keymap[i];
   return 0;
 }
+// For the Windows keyboard functions in window.c, from the same table. A scan code with 0x80 is an extended key.
+unsigned key_vk_of_scan(unsigned scan) { const struct KeyMap *k = key_by_dik(scan); return k ? k->vk : 0; }
+unsigned key_scan_of_vk(unsigned vk) {
+  for (unsigned i = 0; i < sizeof keymap / sizeof *keymap; i++) if (keymap[i].vk == vk) return keymap[i].dik;
+  return 0;
+}
+unsigned key_char_of_vk(unsigned vk) {
+  for (unsigned i = 0; i < sizeof keymap / sizeof *keymap; i++) if (keymap[i].vk == vk) return keymap[i].ch;
+  return 0;
+}
 static void pump_events(void) {
   SDL_Event e;
   while (SDL_PollEvent(&e)) {

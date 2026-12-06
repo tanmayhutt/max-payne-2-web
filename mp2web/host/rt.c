@@ -118,6 +118,9 @@ void rt_call(Cpu *c, uint32_t addr) {
   if ((watch_ret && r32(c->esp) == watch_ret) || (watch_target && addr == watch_target)) watch_report(c, addr);
   if (addr >= HOST_BASE) {
     static unsigned calls;
+    static int listed; // MP2_MISSING=1: list the imports the host does not provide
+    if (!listed && (listed = 1) && getenv("MP2_MISSING"))
+      for (unsigned i = 0; i < host_import_count; i++) if (!host_fns[i]) fprintf(stderr, "missing: %s\n", host_import_names[i]);
     if (rt_yield && !(++calls & 63)) rt_yield();
     uint32_t id = (addr - HOST_BASE) / 4;
     if (id >= host_import_count && id - host_import_count < extra_n) {
