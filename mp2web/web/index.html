@@ -489,6 +489,14 @@ function start() {
 }
 async function boot() {
   if (!crossOriginIsolated) { status('This page must be served with cross-origin isolation headers. Use tools/serve.py.'); return; }
+  // The page is public so link previews and app install work; the game itself needs the site login.
+  // A plain page load always shows the browser's login box, so send the visitor through one.
+  try { if ((await fetch('mp2.js', { method: 'HEAD', cache: 'no-store' })).status === 401) {
+    status('Sign in to play.');
+    $('start').textContent = 'Sign in'; $('start').hidden = false;
+    $('start').onclick = () => { location.href = 'login'; };
+    return;
+  } } catch {}
   const root = await navigator.storage.getDirectory();
   if (await haveGame(root)) { ready(); return; }
   let onServer = false, list = [];
